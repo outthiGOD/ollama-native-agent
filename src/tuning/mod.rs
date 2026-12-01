@@ -4,7 +4,7 @@ pub mod overrides;
 pub mod profile;
 pub mod tools;
 
-pub use calibration::{run_calibration, CalibrationStore};
+pub use calibration::CalibrationStore;
 pub use hardware::{
     compute_optimal_threads, estimate_model_billions, is_likely_memory_or_ctx_error,
     SystemMemoryInfo,
@@ -223,7 +223,7 @@ pub fn tune_for_turn_v2(
         predict_scale,
     );
 
-    let used_override = apply_overrides(ov, &mut ctx, &mut temperature, &mut num_predict);
+    let used_override = apply_overrides(ov.as_ref(), &mut ctx, &mut temperature, &mut num_predict);
     let keep_alive = pressure.keep_alive().to_string();
     let num_thread = compute_optimal_threads(parallel_models, mem.vram_share >= 0.85);
     let kv_tip = kv_cache_tip(ctx, &mem);

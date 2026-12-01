@@ -1,19 +1,5 @@
 use super::profile::TaskProfile;
-
-const DISK_TOUCH_MARKERS: &[&str] = &[
-    "файл",
-    "проект",
-    "папк",
-    "директори",
-    "прочитай",
-    "прочитать",
-    "сохрани",
-    "сохранить",
-    "запиши",
-    "записать",
-    "открой",
-    "открыть",
-];
+use crate::lexicons::tools::DISK_TOUCH_MARKERS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolRisk {
@@ -29,19 +15,37 @@ pub struct ToolSpec {
     pub max_output_chars: usize,
 }
 
+#[allow(dead_code)]
 impl ToolSpec {
     pub const fn requires_confirmation(self) -> bool {
         matches!(self.risk, ToolRisk::Mutating)
     }
 }
 
-#[allow(dead_code)]
 pub const ALL_TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "fs_tree",
+        category: "files",
+        risk: ToolRisk::ReadOnly,
+        max_output_chars: 4000,
+    },
     ToolSpec {
         name: "fs_search",
         category: "files",
         risk: ToolRisk::ReadOnly,
         max_output_chars: 4000,
+    },
+    ToolSpec {
+        name: "fs_grep",
+        category: "files",
+        risk: ToolRisk::ReadOnly,
+        max_output_chars: 6000,
+    },
+    ToolSpec {
+        name: "fs_stat",
+        category: "files",
+        risk: ToolRisk::ReadOnly,
+        max_output_chars: 2000,
     },
     ToolSpec {
         name: "fs_read",
@@ -76,7 +80,7 @@ pub fn prune_tools_for_turn(profile: TaskProfile, prompt_text: &str) -> Vec<Tool
         TaskProfile::FileAnalysis => ALL_TOOLS
             .iter()
             .copied()
-            .filter(|t| t.name == "fs_search" || t.name == "fs_read")
+            .filter(|t| t.risk == ToolRisk::ReadOnly && t.category == "files")
             .collect(),
         TaskProfile::Code => {
             let touches_disk = DISK_TOUCH_MARKERS.iter().any(|m| lower.contains(m));
@@ -104,7 +108,6 @@ fn take_tail_chars(s: &str, max_chars: usize) -> String {
 
 /// Жёстко ограничивает объём вывода инструмента перед попаданием в контекст модели,
 /// сохраняя начало и хвост вывода.
-#[allow(dead_code)]
 pub fn truncate_tool_output(raw: &str, max_chars: usize) -> String {
     let total_chars = raw.chars().count();
     if total_chars <= max_chars || max_chars < 120 {

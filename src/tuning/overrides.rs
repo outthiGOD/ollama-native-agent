@@ -42,13 +42,13 @@ fn model_key_prefix(model_name: &str) -> String {
 }
 
 fn tmp_path_for(path: &Path) -> PathBuf {
-    let mut os_str = path.as_os_string().to_os_string();
+    let mut os_str = path.as_os_str().to_os_string();
     os_str.push(".tmp");
     PathBuf::from(os_str)
 }
 
 fn bak_path_for(path: &Path) -> PathBuf {
-    let mut os_str = path.as_os_string().to_os_string();
+    let mut os_str = path.as_os_str().to_os_string();
     os_str.push(".bak");
     PathBuf::from(os_str)
 }

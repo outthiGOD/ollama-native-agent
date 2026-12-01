@@ -1,12 +1,16 @@
+mod lexicons;
 mod memory;
 mod ollama;
+mod tools;
 mod tuning;
 
 use anyhow::Result;
 use memory::{compaction::MemoryUsage, ChatMemory};
 use ollama::{ModelOptions, OllamaClient};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{self, Write};
+use tools::{ToolCall, ToolEngine};
 use tuning::{
     build_continuation_prompt, calibration::run_calibration, is_continuation_request,
     is_likely_memory_or_ctx_error, tune_for_turn_v2, CalibrationStore, OverrideStore,
@@ -48,6 +52,7 @@ async fn prompt_model_selection(
 fn print_startup_banner(
     selected_model: &str,
     memory: &ChatMemory,
+    tool_engine: &ToolEngine,
     compress_threshold: f64,
     keep_last: usize,
 ) {
@@ -67,7 +72,11 @@ fn print_startup_banner(
         memory.recent.len()
     );
     println!(
-        "Команды: /exit, /clear, /summary, /context, /memory [pins|sem|prj], /pin <текст>, /remember <текст>, /project-note <текст>, /forget <id или фраза>, /calibrate, /override <code|web|files|chat> [ctx=..] [temp=..] [pred=..] [model], /override-clear [профиль] [model]\n"
+        "Песочница инструментов: корень '{}'",
+        tool_engine.sandbox.primary_root().display()
+    );
+    println!(
+        "Команды: /exit, /clear, /summary, /context, /memory [pins|sem|prj], /pin <текст>, /remember <текст>, /project-note <текст>, /forget <id или фраза>, /calibrate, /override <code|web|files|chat> [ctx=..] [temp=..] [pred=..] [model], /override-clear [профиль] [model], /tool <fs_tree|fs_search|fs_grep|fs_stat|fs_read> [json]\n"
     );
 }
 
@@ -118,6 +127,28 @@ fn parse_override_command(rest: &str) -> Option<(TaskProfile, ProfileOverride, b
     Some((prof, ov, bind_to_model))
 }
 
+fn parse_tool_command(rest: &str) -> Result<(String, Value)> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "Укажите имя инструмента и опционально JSON-аргументы. Пример: /tool fs_read {{\"path\":\"Cargo.toml\",\"start_line\":1,\"line_count\":30}}"
+        );
+    }
+
+    let (name, args_part) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+
+    let arguments = if args_part.is_empty() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        serde_json::from_str::<Value>(args_part)?
+    };
+
+    Ok((name.to_string(), arguments))
+}
+
 async fn run_chat_loop(
     client: &OllamaClient,
     selected_model: &str,
@@ -125,6 +156,7 @@ async fn run_chat_loop(
     memory: &mut ChatMemory,
     calibration: &mut CalibrationStore,
     overrides: &mut OverrideStore,
+    tool_engine: &ToolEngine,
 ) -> Result<()> {
     let mut previous_ctx: Option<u32> = None;
     let mut last_profile: Option<TaskProfile> = None;
@@ -303,6 +335,23 @@ async fn run_chat_loop(
             };
             let count = overrides.clear_override(model_opt, prof)?;
             println!("[Сброшено переопределений: {}]\n", count);
+            continue;
+        }
+
+        if text == "/tool" || text.starts_with("/tool ") {
+            let rest = text.strip_prefix("/tool").map(|s| s.trim()).unwrap_or("");
+            match parse_tool_command(rest) {
+                Ok((name, arguments)) => {
+                    let res = tool_engine.execute(&ToolCall { name, arguments });
+                    println!(
+                        "\n[Инструмент '{}' | ok={} | усечено={}]\n{}\n",
+                        res.tool_name, res.ok, res.truncated, res.output
+                    );
+                }
+                Err(err) => {
+                    println!("\n[Ошибка разбора /tool: {:#}]\n", err);
+                }
+            }
             continue;
         }
 
@@ -519,8 +568,15 @@ async fn main() -> Result<()> {
 
     let mut calibration = CalibrationStore::load_or_init();
     let mut overrides = OverrideStore::load_or_init();
+    let tool_engine = ToolEngine::new();
 
-    print_startup_banner(&selected_model, &memory, compress_threshold, keep_last);
+    print_startup_banner(
+        &selected_model,
+        &memory,
+        &tool_engine,
+        compress_threshold,
+        keep_last,
+    );
 
     let loop_res = run_chat_loop(
         &client,
@@ -529,6 +585,7 @@ async fn main() -> Result<()> {
         &mut memory,
         &mut calibration,
         &mut overrides,
+        &tool_engine,
     )
     .await;
 

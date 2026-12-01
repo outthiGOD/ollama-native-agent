@@ -1,0 +1,28 @@
+{
+  "allowed_roots": [
+    "E:\\Jarvis"
+  ],
+  "blocked_filenames": [
+    ".env",
+    "secrets.json",
+    "credentials.json",
+    "token.json",
+    "id_rsa",
+    "id_ed25519"
+  ],
+  "blocked_extensions": [
+    ".env",
+    ".pfx",
+    ".p12",
+    ".key",
+    ".pem",
+    ".crt",
+    ".cer",
+    ".der",
+    ".secret",
+    ".kdbx"
+  ],
+  "max_read_bytes": 524288,
+  "max_search_results": 100,
+  "max_grep_matches": 80
+}

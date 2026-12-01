@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const CALIBRATION_PATH: &str = "data/tuning/calibration.json";
@@ -78,10 +78,16 @@ fn detect_tuning_context(
     (mem, bill)
 }
 
+fn tmp_path_for(path: &Path) -> PathBuf {
+    let mut os_str = path.as_os_str().to_os_string();
+    os_str.push(".tmp");
+    PathBuf::from(os_str)
+}
+
 impl CalibrationStore {
     pub fn load_or_init() -> Self {
         let path = PathBuf::from(CALIBRATION_PATH);
-        let tmp_path = Self::tmp_path(&path);
+        let tmp_path = tmp_path_for(&path);
 
         if path.exists() {
             if tmp_path.exists() {
@@ -105,21 +111,17 @@ impl CalibrationStore {
         Self::default()
     }
 
-    fn tmp_path(path: &PathBuf) -> PathBuf {
-        let mut os_str = path.as_os_string().to_os_string();
-        os_str.push(".tmp");
-        PathBuf::from(os_str)
-    }
-
     pub fn save(&self) -> Result<()> {
         let path = PathBuf::from(CALIBRATION_PATH);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("Не удалось создать директорию калибровки: {}", parent.display())
-            })?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("Не удалось создать директорию калибровки: {}", parent.display())
+                })?;
+            }
         }
         let json = serde_json::to_string_pretty(self)?;
-        let tmp = Self::tmp_path(&path);
+        let tmp = tmp_path_for(&path);
 
         fs::write(&tmp, json)
             .with_context(|| format!("Не удалось записать временный файл калибровки: {}", tmp.display()))?;
