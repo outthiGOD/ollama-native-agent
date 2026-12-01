@@ -2,8 +2,13 @@ use crate::ollama::{ChatMessage, OllamaClient, StreamStats};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+const MAX_SUMMARY_CHARS: usize = 3200;
+const SUMMARY_WRAPPER_CHARS: usize = 140;
+const MEMORY_WRAPPER_CHARS: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryNote {
@@ -11,10 +16,13 @@ pub struct MemoryNote {
     pub content: String,
     pub tags: Vec<String>,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PersistedMemoryData {
+    #[serde(default)]
+    pub pinned_facts: Vec<MemoryNote>,
     pub summary: Option<String>,
     pub recent: Vec<ChatMessage>,
     pub semantic_notes: Vec<MemoryNote>,
@@ -29,11 +37,13 @@ pub struct MemoryUsage {
     pub has_real_tokens: bool,
     pub recent_messages: usize,
     pub has_summary: bool,
+    pub pinned_count: usize,
     pub semantic_count: usize,
     pub project_count: usize,
 }
 
 pub struct ChatMemory {
+    pub pinned_facts: Vec<MemoryNote>,
     pub summary: Option<String>,
     pub recent: Vec<ChatMessage>,
     pub semantic_notes: Vec<MemoryNote>,
@@ -57,6 +67,7 @@ impl ChatMemory {
         storage_path: impl AsRef<Path>,
     ) -> Self {
         Self {
+            pinned_facts: Vec::new(),
             summary: None,
             recent: Vec::new(),
             semantic_notes: Vec::new(),
@@ -72,7 +83,12 @@ impl ChatMemory {
         }
     }
 
-    /// Загружает сохранённое состояние с диска, если файл существует.
+    /// Обновляет целевой лимит контекстного окна (например, при синхронизации с `num_ctx` модели).
+    pub fn set_context_limit_tokens(&mut self, limit: usize) {
+        self.context_limit_tokens = limit.max(512);
+    }
+
+    /// Загружает сохранённое состояние с диска, подчищая при необходимости осиротевший `.tmp`.
     pub fn load_or_init(
         context_limit_tokens: usize,
         compress_threshold: f64,
@@ -88,7 +104,13 @@ impl ChatMemory {
             storage_path,
         );
 
+        let tmp_path = mem.tmp_storage_path();
+
         if mem.storage_path.exists() {
+            if tmp_path.exists() {
+                let _ = fs::remove_file(&tmp_path);
+            }
+
             let raw = fs::read_to_string(&mem.storage_path).with_context(|| {
                 format!(
                     "Не удалось прочитать файл памяти: {}",
@@ -102,17 +124,31 @@ impl ChatMemory {
                         mem.storage_path.display()
                     )
                 })?;
+                mem.pinned_facts = data.pinned_facts;
                 mem.summary = data.summary;
                 mem.recent = data.recent;
                 mem.semantic_notes = data.semantic_notes;
                 mem.project_notes = data.project_notes;
             }
+        } else if tmp_path.exists() {
+            // Если основной файл отсутствует, но остался временный — пробуем восстановить из него
+            if let Ok(raw) = fs::read_to_string(&tmp_path) {
+                if let Ok(data) = serde_json::from_str::<PersistedMemoryData>(&raw) {
+                    mem.pinned_facts = data.pinned_facts;
+                    mem.summary = data.summary;
+                    mem.recent = data.recent;
+                    mem.semantic_notes = data.semantic_notes;
+                    mem.project_notes = data.project_notes;
+                    let _ = mem.save_to_disk();
+                }
+            }
+            let _ = fs::remove_file(&tmp_path);
         }
 
         Ok(mem)
     }
 
-    /// Сохраняет текущее состояние памяти на диск в JSON.
+    /// Атомарно сохраняет состояние памяти на диск в JSON (через временный файл + переименование).
     pub fn save_to_disk(&self) -> Result<()> {
         if let Some(parent) = self.storage_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -123,6 +159,7 @@ impl ChatMemory {
         }
 
         let payload = PersistedMemoryData {
+            pinned_facts: self.pinned_facts.clone(),
             summary: self.summary.clone(),
             recent: self.recent.clone(),
             semantic_notes: self.semantic_notes.clone(),
@@ -130,14 +167,38 @@ impl ChatMemory {
         };
 
         let json = serde_json::to_string_pretty(&payload)?;
-        fs::write(&self.storage_path, json).with_context(|| {
+        let tmp_path = self.tmp_storage_path();
+
+        fs::write(&tmp_path, json).with_context(|| {
             format!(
-                "Не удалось записать файл памяти: {}",
+                "Не удалось записать временный файл памяти: {}",
+                tmp_path.display()
+            )
+        })?;
+
+        if self.storage_path.exists() {
+            fs::remove_file(&self.storage_path).with_context(|| {
+                format!(
+                    "Не удалось заменить старый файл памяти: {}",
+                    self.storage_path.display()
+                )
+            })?;
+        }
+
+        fs::rename(&tmp_path, &self.storage_path).with_context(|| {
+            format!(
+                "Не удалось переместить временный файл памяти в {}",
                 self.storage_path.display()
             )
         })?;
 
         Ok(())
+    }
+
+    fn tmp_storage_path(&self) -> PathBuf {
+        let mut os_str = self.storage_path.as_os_str().to_os_string();
+        os_str.push(".tmp");
+        PathBuf::from(os_str)
     }
 
     pub fn push(&mut self, role: impl Into<String>, content: impl Into<String>) {
@@ -147,39 +208,119 @@ impl ChatMemory {
         });
     }
 
-    /// Добавляет устойчивый факт/правило в смысловую/эпизодическую память.
-    pub fn add_semantic_note(&mut self, content: impl Into<String>) -> Result<()> {
+    /// Добавляет или обновляет жёсткий якорь (критичный факт / инвариант / ограничение).
+    pub fn add_pinned_fact(&mut self, content: impl Into<String>) -> Result<bool> {
         let text = content.into().trim().to_string();
         if text.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let tags = Self::extract_tags(&text);
-        self.semantic_notes.push(MemoryNote {
-            id: format!("sem_{}", Utc::now().timestamp_millis()),
-            content: text,
-            tags,
-            created_at: Utc::now(),
-        });
-        self.save_to_disk()
+        let updated = Self::upsert_note(&mut self.pinned_facts, "pin", text);
+        self.save_to_disk()?;
+        Ok(updated)
     }
 
-    /// Добавляет заметку/правило/контекст в проектную память.
-    pub fn add_project_note(&mut self, content: impl Into<String>) -> Result<()> {
+    /// Добавляет или обновляет факт в смысловой/эпизодической памяти.
+    pub fn add_semantic_note(&mut self, content: impl Into<String>) -> Result<bool> {
         let text = content.into().trim().to_string();
         if text.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let tags = Self::extract_tags(&text);
-        self.project_notes.push(MemoryNote {
-            id: format!("prj_{}", Utc::now().timestamp_millis()),
-            content: text,
-            tags,
-            created_at: Utc::now(),
-        });
-        self.save_to_disk()
+        let updated = Self::upsert_note(&mut self.semantic_notes, "sem", text);
+        self.save_to_disk()?;
+        Ok(updated)
     }
 
-    /// Очищает краткосрочную память (карточку и текущие сообщения), сохраняя долговременные заметки.
+    /// Добавляет или обновляет заметку в проектной памяти.
+    pub fn add_project_note(&mut self, content: impl Into<String>) -> Result<bool> {
+        let text = content.into().trim().to_string();
+        if text.is_empty() {
+            return Ok(false);
+        }
+        let updated = Self::upsert_note(&mut self.project_notes, "prj", text);
+        self.save_to_disk()?;
+        Ok(updated)
+    }
+
+    /// Удаляет заметки по точному ID или вхождению подстроки (без учёта регистра).
+    /// Возвращает список удалённых записей в виде `"[id] контент"`.
+    pub fn forget(&mut self, query: &str) -> Result<Vec<String>> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut removed_items = Vec::new();
+        let matches = |n: &MemoryNote| -> bool {
+            n.id.to_lowercase() == needle || n.content.to_lowercase().contains(&needle)
+        };
+
+        for n in self.pinned_facts.iter().filter(|n| matches(n)) {
+            removed_items.push(format!("[{}] {}", n.id, n.content));
+        }
+        self.pinned_facts.retain(|n| !matches(n));
+
+        for n in self.semantic_notes.iter().filter(|n| matches(n)) {
+            removed_items.push(format!("[{}] {}", n.id, n.content));
+        }
+        self.semantic_notes.retain(|n| !matches(n));
+
+        for n in self.project_notes.iter().filter(|n| matches(n)) {
+            removed_items.push(format!("[{}] {}", n.id, n.content));
+        }
+        self.project_notes.retain(|n| !matches(n));
+
+        if !removed_items.is_empty() {
+            self.save_to_disk()?;
+        }
+        Ok(removed_items)
+    }
+
+    /// Обновляет существующую похожую запись либо создаёт новую (защита от дублей и устаревших версий).
+    fn upsert_note(list: &mut Vec<MemoryNote>, prefix: &str, text: String) -> bool {
+        let now = Utc::now();
+        let new_tags = Self::extract_tags(&text);
+        let new_lower = text.to_lowercase();
+
+        if let Some(existing) = list.iter_mut().find(|n| {
+            let old_lower = n.content.to_lowercase();
+            if old_lower == new_lower {
+                return true;
+            }
+            let overlap = Self::tag_overlap_ratio(&n.tags, &new_tags);
+            overlap >= 0.65 && (n.tags.len() >= 2 && new_tags.len() >= 2)
+        }) {
+            existing.content = text;
+            existing.tags = new_tags;
+            existing.updated_at = now;
+            return true;
+        }
+
+        list.push(MemoryNote {
+            id: format!("{}_{}", prefix, now.timestamp_millis()),
+            content: text,
+            tags: new_tags,
+            created_at: now,
+            updated_at: now,
+        });
+        false
+    }
+
+    fn tag_overlap_ratio(a: &[String], b: &[String]) -> f64 {
+        if a.is_empty() || b.is_empty() {
+            return 0.0;
+        }
+        let set_a: HashSet<&str> = a.iter().map(|s| s.as_str()).collect();
+        let set_b: HashSet<&str> = b.iter().map(|s| s.as_str()).collect();
+        let inter = set_a.intersection(&set_b).count() as f64;
+        let denom = set_a.len().min(set_b.len()) as f64;
+        if denom == 0.0 {
+            0.0
+        } else {
+            inter / denom
+        }
+    }
+
+    /// Очищает краткосрочную память (карточку и текущие сообщения), сохраняя якоря и долговременные заметки.
     pub fn clear_short_term(&mut self) -> Result<()> {
         self.summary = None;
         self.recent.clear();
@@ -202,10 +343,19 @@ impl ChatMemory {
         }
     }
 
+    /// Суммарный объём символов активного контекста (карточка + обёртка + блок памяти + свежие реплики).
     pub fn total_chars(&self) -> usize {
-        let summary_len = self.summary.as_ref().map_or(0, |s| s.len());
+        let summary_len = self.summary.as_ref().map_or(0, |s| {
+            s.len() + SUMMARY_WRAPPER_CHARS
+        });
+        let mem_block = self.build_memory_block_within_budget();
+        let mem_len = if mem_block.is_empty() {
+            0
+        } else {
+            mem_block.len() + MEMORY_WRAPPER_CHARS
+        };
         let recent_len: usize = self.recent.iter().map(|m| m.content.len()).sum();
-        summary_len + recent_len
+        summary_len + mem_len + recent_len
     }
 
     /// Оценивает текущие токены: опирается на последний замер Ollama + прирост символов после него.
@@ -237,31 +387,46 @@ impl ChatMemory {
             has_real_tokens,
             recent_messages: self.recent.len(),
             has_summary: self.summary.is_some(),
+            pinned_count: self.pinned_facts.len(),
             semantic_count: self.semantic_notes.len(),
             project_count: self.project_notes.len(),
         }
     }
 
-    /// Подбирает релевантные заметки из смысловой и проектной памяти в пределах `memory_budget_tokens`.
-    fn select_relevant_notes_within_budget(&self) -> String {
+    /// Собирает блок памяти в пределах `memory_budget_tokens`:
+    /// сначала якоря (`pinned_facts`), затем наиболее релевантные и свежие заметки из проектной и смысловой памяти.
+    fn build_memory_block_within_budget(&self) -> String {
         let query_tokens = self.latest_query_tokens();
-        let mut ranked: Vec<(usize, String)> = Vec::new();
+        let now = Utc::now();
+        let max_chars = self.memory_budget_tokens.saturating_mul(4);
+
+        let mut selected = Vec::new();
+        let mut used_chars = 0;
+
+        for pin in &self.pinned_facts {
+            let line = format!("[Якорь] {}", pin.content);
+            let line_len = line.len() + 1;
+            if used_chars + line_len <= max_chars {
+                used_chars += line_len;
+                selected.push(line);
+            }
+        }
+
+        let mut ranked: Vec<(i64, String)> = Vec::new();
 
         for note in &self.project_notes {
-            let score = Self::relevance_score(&note.content, &note.tags, &query_tokens) + 2;
-            ranked.push((score, format!("[Проект] {}", note.content)));
+            let rel = Self::relevance_score(&note.content, &note.tags, &query_tokens) as i64 * 10;
+            let recency = Self::recency_bonus(&note.updated_at, &now);
+            ranked.push((rel + recency + 15, format!("[Проект] {}", note.content)));
         }
 
         for note in &self.semantic_notes {
-            let score = Self::relevance_score(&note.content, &note.tags, &query_tokens) + 1;
-            ranked.push((score, format!("[Факт/память] {}", note.content)));
+            let rel = Self::relevance_score(&note.content, &note.tags, &query_tokens) as i64 * 10;
+            let recency = Self::recency_bonus(&note.updated_at, &now);
+            ranked.push((rel + recency + 5, format!("[Факт] {}", note.content)));
         }
 
         ranked.sort_by(|a, b| b.0.cmp(&a.0));
-
-        let max_chars = self.memory_budget_tokens.saturating_mul(4);
-        let mut selected = Vec::new();
-        let mut used_chars = 0;
 
         for (_, line) in ranked {
             let line_len = line.len() + 1;
@@ -273,6 +438,17 @@ impl ChatMemory {
         }
 
         selected.join("\n")
+    }
+
+    fn recency_bonus(updated_at: &DateTime<Utc>, now: &DateTime<Utc>) -> i64 {
+        let hours = now.signed_duration_since(*updated_at).num_hours().max(0);
+        if hours < 24 {
+            8
+        } else if hours < 24 * 7 {
+            4
+        } else {
+            1
+        }
     }
 
     fn latest_query_tokens(&self) -> Vec<String> {
@@ -288,9 +464,9 @@ impl ChatMemory {
 
     fn extract_tags(text: &str) -> Vec<String> {
         text.to_lowercase()
-            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/' && c != '\\')
             .filter(|w| w.chars().count() >= 3)
-            .take(24)
+            .take(32)
             .map(|w| w.to_string())
             .collect()
     }
@@ -309,19 +485,19 @@ impl ChatMemory {
     }
 
     /// Собирает контекст для отправки в модель:
-    /// 1) смысловая и проектная память в пределах бюджета токенов,
+    /// 1) якоря + релевантная проектная и смысловая память в пределах бюджета токенов,
     /// 2) карточка состояния короткой памяти,
     /// 3) свежие сообщения.
     pub fn build_messages(&self) -> Vec<ChatMessage> {
         let mut out = Vec::new();
 
-        let notes_block = self.select_relevant_notes_within_budget();
-        if !notes_block.is_empty() {
+        let mem_block = self.build_memory_block_within_budget();
+        if !mem_block.is_empty() {
             out.push(ChatMessage {
                 role: "system".to_string(),
                 content: format!(
-                    "Долговременная и проектная память (учитывай при ответе):\n{}",
-                    notes_block
+                    "Закреплённые правила, якоря и релевантная память (соблюдай строго):\n{}",
+                    mem_block
                 ),
             });
         }
@@ -330,7 +506,7 @@ impl ChatMemory {
             out.push(ChatMessage {
                 role: "system".to_string(),
                 content: format!(
-                    "Карточка состояния предыдущего диалога. Используй её как надёжный контекст, не теряя точных фактов:\n{}",
+                    "Карточка состояния предыдущего диалога. Используй её как актуальный контекст:\n{}",
                     card
                 ),
             });
@@ -382,16 +558,22 @@ impl ChatMemory {
         let prompt = vec![
             ChatMessage {
                 role: "system".to_string(),
-                content: "\
+                content: format!(
+                    "\
 Ты обновляешь структурированную «Карточку состояния» диалога на русском языке.
-Слей старую карточку и новые реплики в единую краткую и плотную карточку без воды.
-Обязательно сохраняй точные пути, имена файлов/моделей, числа, команды и идентификаторы.
+Слей старую карточку и новые реплики в единую плотную карточку без воды.
+Правила качества:
+- Если решение или факт изменился, заменяй старое на новое (не оставляй противоречий и отменённых вариантов).
+- Убирай выполненные мелкие шаги и лишние детали, оставляя суть и текущее состояние.
+- Обязательно сохраняй точные пути, имена файлов/моделей, порты, числа, команды и идентификаторы.
+- Общий объём карточки не должен превышать {} символов.
 Выведи строго 4 раздела:
 1. Что уже сделано:
 2. Принятые решения:
 3. Открытые задачи и вопросы:
-4. Важные факты, пути и параметры:"
-                    .to_string(),
+4. Важные факты, пути и параметры:",
+                    MAX_SUMMARY_CHARS
+                ),
             },
             ChatMessage {
                 role: "user".to_string(),
@@ -403,11 +585,13 @@ impl ChatMemory {
         let cleaned = new_card.trim();
 
         if !cleaned.is_empty() {
-            self.summary = Some(cleaned.to_string());
+            let bounded: String = cleaned.chars().take(MAX_SUMMARY_CHARS).collect();
+            self.summary = Some(bounded);
         } else if self.summary.is_none() {
+            let fallback: String = fallback_source.chars().take(1200).collect();
             self.summary = Some(format!(
                 "1. Что уже сделано:\nСжата ранняя часть диалога.\n2. Принятые решения:\nСм. фрагмент ниже.\n3. Открытые задачи и вопросы:\nПродолжить работу по задаче.\n4. Важные факты, пути и параметры:\n{}",
-                fallback_source
+                fallback
             ));
         }
 

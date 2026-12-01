@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
     let context_limit_tokens = 4096;
     let compress_threshold = 0.70;
     let keep_last = 4;
-    let memory_budget_tokens = 400;
+    let memory_budget_tokens = 500;
     let storage_path = "data/memory/memory_state.json";
 
     let mut memory = ChatMemory::load_or_init(
@@ -55,14 +55,15 @@ async fn main() -> Result<()> {
         memory_budget_tokens
     );
     println!(
-        "Загружено из памяти: карточка={}, свежих сообщ.={}, фактов={}, проектных заметок={}",
-        if memory.summary.is_some() { "да" } else { "нет" },
-        memory.recent.len(),
+        "Загружено: якорей={}, фактов={}, проектных заметок={}, карточка={}, свежих сообщ.={}",
+        memory.pinned_facts.len(),
         memory.semantic_notes.len(),
-        memory.project_notes.len()
+        memory.project_notes.len(),
+        if memory.summary.is_some() { "да" } else { "нет" },
+        memory.recent.len()
     );
     println!(
-        "Команды: /exit — выход, /clear — очистить короткую память, /summary — карточка, /context — загрузка, /memory — слои памяти, /remember <текст>, /project-note <текст>\n"
+        "Команды: /exit, /clear, /summary, /context, /memory [pins|sem|prj], /pin <текст>, /remember <текст>, /project-note <текст>, /forget <id или фраза>\n"
     );
 
     loop {
@@ -85,7 +86,7 @@ async fn main() -> Result<()> {
 
         if text == "/clear" {
             memory.clear_short_term()?;
-            println!("[Короткая память и карточка состояния очищены; долговременные заметки сохранены]\n");
+            println!("[Короткая память очищена; якоря, смысловая и проектная память сохранены]\n");
             continue;
         }
 
@@ -100,42 +101,83 @@ async fn main() -> Result<()> {
         if text == "/context" {
             let u = memory.usage();
             println!(
-                "\n[Контекст: ~{} / {} токенов ({:.1}%), источник: {}, свежих сообщ.: {}, карточка: {}, фактов: {}, проект: {}]\n",
+                "\n[Контекст: ~{} / {} токенов ({:.1}%), источник: {}, свежих сообщ.: {}, карточка: {}, якорей: {}, фактов: {}, проект: {}]\n",
                 u.used_tokens_est,
                 u.context_limit_tokens,
                 u.usage_ratio * 100.0,
                 if u.has_real_tokens { "Ollama + дельта" } else { "оценка по символам" },
                 u.recent_messages,
                 if u.has_summary { "есть" } else { "нет" },
+                u.pinned_count,
                 u.semantic_count,
                 u.project_count
             );
             continue;
         }
 
-        if text == "/memory" {
+        if text == "/memory" || text.starts_with("/memory ") {
+            let filter = text.strip_prefix("/memory ").map(|s| s.trim()).unwrap_or("");
             println!("\n[Слои памяти (бюджет подмешивания: ~{} токенов)]", memory.memory_budget_tokens);
-            println!("  Смысловая/эпизодическая память ({}):", memory.semantic_notes.len());
-            for n in &memory.semantic_notes {
-                println!("    - {}", n.content);
+            if filter.is_empty() || filter == "pins" {
+                println!("  Жёсткие якоря ({}):", memory.pinned_facts.len());
+                for n in &memory.pinned_facts {
+                    println!("    - [{}] {}", n.id, n.content);
+                }
             }
-            println!("  Проектная память ({}):", memory.project_notes.len());
-            for n in &memory.project_notes {
-                println!("    - {}", n.content);
+            if filter.is_empty() || filter == "sem" {
+                println!("  Смысловая память ({}):", memory.semantic_notes.len());
+                for n in &memory.semantic_notes {
+                    println!("    - [{}] {}", n.id, n.content);
+                }
+            }
+            if filter.is_empty() || filter == "prj" {
+                println!("  Проектная память ({}):", memory.project_notes.len());
+                for n in &memory.project_notes {
+                    println!("    - [{}] {}", n.id, n.content);
+                }
             }
             println!();
             continue;
         }
 
+        if let Some(pin_text) = text.strip_prefix("/pin ") {
+            let updated = memory.add_pinned_fact(pin_text)?;
+            println!(
+                "[{} в жёсткие якоря]\n",
+                if updated { "Обновлено" } else { "Добавлено" }
+            );
+            continue;
+        }
+
         if let Some(note_text) = text.strip_prefix("/remember ") {
-            memory.add_semantic_note(note_text)?;
-            println!("[Сохранено в смысловую память]\n");
+            let updated = memory.add_semantic_note(note_text)?;
+            println!(
+                "[{} в смысловую память]\n",
+                if updated { "Обновлено" } else { "Добавлено" }
+            );
             continue;
         }
 
         if let Some(proj_text) = text.strip_prefix("/project-note ") {
-            memory.add_project_note(proj_text)?;
-            println!("[Сохранено в проектную память]\n");
+            let updated = memory.add_project_note(proj_text)?;
+            println!(
+                "[{} в проектную память]\n",
+                if updated { "Обновлено" } else { "Добавлено" }
+            );
+            continue;
+        }
+
+        if let Some(forget_query) = text.strip_prefix("/forget ") {
+            let removed = memory.forget(forget_query)?;
+            if removed.is_empty() {
+                println!("[Совпадений для удаления не найдено]\n");
+            } else {
+                println!("[Удалено записей: {}]", removed.len());
+                for item in removed {
+                    println!("  - {}", item);
+                }
+                println!();
+            }
             continue;
         }
 
@@ -181,7 +223,7 @@ async fn main() -> Result<()> {
 
         if let Some(after_compress) = memory.compress_if_needed(&client, &selected_model).await? {
             println!(
-                "[Карточка состояния обновлена и сохранена: контекст ~{} / {} токенов ({:.1}%)]\n",
+                "[Карточка состояния обновлена и атомарно сохранена: контекст ~{} / {} токенов ({:.1}%)]\n",
                 after_compress.used_tokens_est,
                 after_compress.context_limit_tokens,
                 after_compress.usage_ratio * 100.0

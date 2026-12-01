@@ -23,13 +23,15 @@ Cargo.lock
 *.swo
 *~
 
-# Временные файлы, логи и кэш приложения
+# Временные файлы, логи, кэш и локальные данные приложения
 *.log
 *.tmp
 *.temp
 *.bak
 *.cache
 data/cache/
+data/memory/*.json
+data/memory/*.tmp
 
 # Системные файлы Windows и macOS
 Thumbs.db
