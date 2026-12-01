@@ -1,0 +1,42 @@
+# Секреты, токены и локальные конфигурации
+.env
+.env.*
+!.env.example
+*.secret
+secrets.json
+credentials.json
+token.json
+
+# Артефакты сборки Rust и Cargo
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Настройки/кэш редакторов и IDE (оставьте .vscode/, если хотите хранить общие настройки проекта)
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+
+# Временные файлы, логи и кэш приложения
+*.log
+*.tmp
+*.temp
+*.bak
+*.cache
+data/cache/
+
+# Системные файлы Windows и macOS
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+.DS_Store
