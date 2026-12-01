@@ -1,44 +1,48 @@
-# Секреты, токены и локальные конфигурации
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+
+# Environment variables, tokens, and local secrets
 .env
 .env.*
 !.env.example
-*.secret
-secrets.json
-credentials.json
-token.json
+*secret*
+*credentials*
+*.pem
+*.key
 
-# Артефакты сборки Rust и Cargo
-/target/
-**/*.rs.bk
-Cargo.lock
+# Runtime data, memory state, tuning calibration, and overrides
+data/memory/
+data/tuning/calibration.json
+data/tuning/overrides.json
+data/cache/
+data/logs/
+data/backups/
 
-# Настройки/кэш редакторов и IDE (оставьте .vscode/, если хотите хранить общие настройки проекта)
+# Temporary / backup files
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+
+# Windows system files
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Editor / IDE files
 .vscode/*
 !.vscode/settings.json
 !.vscode/tasks.json
 !.vscode/launch.json
 !.vscode/extensions.json
 .idea/
-*.swp
-*.swo
-*~
-
-# Временные файлы, логи, кэш и локальные данные приложения
-*.log
-*.tmp
-*.temp
-*.bak
-*.cache
-data/cache/
-data/memory/*.json
-data/memory/*.tmp
-
-# Системные файлы Windows и macOS
-Thumbs.db
-Thumbs.db:encryptable
-ehthumbs.db
-ehthumbs_vista.db
-Desktop.ini
-$RECYCLE.BIN/
-*.lnk
-.DS_Store
+*.code-workspace
