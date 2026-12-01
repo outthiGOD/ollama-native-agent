@@ -1,6 +1,9 @@
 use crate::ollama::RunningModel;
 use std::thread;
 
+const BYTES_PER_MB: u64 = 1024 * 1024;
+const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
 #[derive(Debug, Clone, Default)]
 pub struct SystemMemoryInfo {
     pub total_mb: u64,
@@ -23,9 +26,9 @@ impl SystemMemoryInfo {
             total_model_bytes = total_model_bytes.saturating_add(m.size);
         }
 
-        let vram_used_mb = total_vram_bytes / (1024 * 1024);
+        let vram_used_mb = total_vram_bytes / BYTES_PER_MB;
         let host_ram_used_by_ollama_mb =
-            total_model_bytes.saturating_sub(total_vram_bytes) / (1024 * 1024);
+            total_model_bytes.saturating_sub(total_vram_bytes) / BYTES_PER_MB;
 
         let vram_share = if total_model_bytes == 0 {
             1.0
@@ -86,22 +89,49 @@ impl SystemMemoryInfo {
         };
 
         let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
-        if ok == 0 {
+        if ok == 0 || status.dw_length == 0 || status.ull_total_phys == 0 {
             return None;
         }
 
         Some((
-            status.ull_total_phys / (1024 * 1024),
-            status.ull_avail_phys / (1024 * 1024),
+            status.ull_total_phys / BYTES_PER_MB,
+            status.ull_avail_phys / BYTES_PER_MB,
         ))
     }
+}
+
+fn contains_param_tag(haystack_lower: &str, tag: &str) -> bool {
+    let mut start = 0;
+    while let Some(idx) = haystack_lower[start..].find(tag) {
+        let abs_start = start + idx;
+        let abs_end = abs_start + tag.len();
+
+        let prev_ok = abs_start == 0
+            || !haystack_lower[..abs_start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '.');
+
+        let next_ok = abs_end == haystack_lower.len()
+            || !haystack_lower[abs_end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric());
+
+        if prev_ok && next_ok {
+            return true;
+        }
+
+        start = abs_end;
+    }
+    false
 }
 
 /// Оценивает примерный размер модели в миллиардах параметров по имени/тегу и/или байтам из /api/tags.
 pub fn estimate_model_billions(model_name: &str, actual_bytes: Option<u64>) -> f32 {
     if let Some(bytes) = actual_bytes {
         if bytes > 0 {
-            let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let gb = bytes as f64 / BYTES_PER_GB;
             let est = (gb / 0.65) as f32;
             if est > 0.3 && est < 200.0 {
                 return (est * 10.0).round() / 10.0;
@@ -121,10 +151,11 @@ pub fn estimate_model_billions(model_name: &str, actual_bytes: Option<u64>) -> f
         ("3b", 3.0),
         ("1.5b", 1.5),
         ("1b", 1.0),
+        ("0.5b", 0.5),
     ];
 
     for (needle, size) in candidates {
-        if lower.contains(needle) {
+        if contains_param_tag(&lower, needle) {
             return size;
         }
     }
@@ -155,12 +186,9 @@ pub fn compute_optimal_threads(active_models_count: usize, high_vram_offload: bo
 /// Проверяет, похожа ли ошибка от Ollama на нехватку памяти / контекста / перегрузку при большом num_ctx.
 pub fn is_likely_memory_or_ctx_error(err: &anyhow::Error) -> bool {
     let msg = format!("{:#}", err).to_lowercase();
-    msg.contains("out of memory")
-        || msg.contains("cuda")
-        || msg.contains("kv cache")
-        || msg.contains("context")
-        || msg.contains("memory")
-        || msg.contains("500")
-        || msg.contains("503")
-        || msg.contains("timeout")
+    let mem_or_ctx_markers = ["out of memory", "cuda", "kv cache", "context", "memory"];
+    let transient_overload_markers = ["500", "503", "timeout"];
+
+    mem_or_ctx_markers.iter().any(|m| msg.contains(m))
+        || transient_overload_markers.iter().any(|m| msg.contains(m))
 }

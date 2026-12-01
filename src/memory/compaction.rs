@@ -3,8 +3,8 @@ use crate::ollama::{ChatMessage, OllamaClient, StreamStats};
 use anyhow::Result;
 
 pub const MAX_SUMMARY_CHARS: usize = 3200;
-pub const SUMMARY_WRAPPER_CHARS: usize = 140;
-pub const MEMORY_WRAPPER_CHARS: usize = 100;
+const SUMMARY_WRAPPER_CHARS: usize = 140;
+const MEMORY_WRAPPER_CHARS: usize = 100;
 
 #[derive(Debug, Clone, Default)]
 pub struct MemoryUsage {
@@ -21,9 +21,9 @@ pub struct MemoryUsage {
 
 #[derive(Debug, Default)]
 pub struct TokenTracker {
-    pub last_prompt_tokens: Option<usize>,
-    pub last_completion_tokens: Option<usize>,
-    pub chars_at_last_token_report: Option<usize>,
+    last_prompt_tokens: Option<usize>,
+    last_completion_tokens: Option<usize>,
+    chars_at_last_token_report: Option<usize>,
 }
 
 impl TokenTracker {
@@ -61,6 +61,29 @@ impl TokenTracker {
     }
 }
 
+fn active_memory_block(
+    pinned_facts: &[MemoryNote],
+    project_notes: &[MemoryNote],
+    semantic_notes: &[MemoryNote],
+    recent: &[ChatMessage],
+    memory_budget_tokens: usize,
+) -> String {
+    let last_user_prompt = recent
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+
+    build_memory_block_within_budget(
+        pinned_facts,
+        project_notes,
+        semantic_notes,
+        last_user_prompt,
+        memory_budget_tokens,
+    )
+}
+
 pub fn total_active_chars(
     pinned_facts: &[MemoryNote],
     project_notes: &[MemoryNote],
@@ -69,19 +92,12 @@ pub fn total_active_chars(
     recent: &[ChatMessage],
     memory_budget_tokens: usize,
 ) -> usize {
-    let last_user_prompt = recent
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.as_str())
-        .unwrap_or("");
-
     let summary_len = summary.map_or(0, |s| s.len() + SUMMARY_WRAPPER_CHARS);
-    let mem_block = build_memory_block_within_budget(
+    let mem_block = active_memory_block(
         pinned_facts,
         project_notes,
         semantic_notes,
-        last_user_prompt,
+        recent,
         memory_budget_tokens,
     );
     let mem_len = if mem_block.is_empty() {
@@ -104,18 +120,11 @@ pub fn compose_messages(
 ) -> Vec<ChatMessage> {
     let mut out = Vec::new();
 
-    let last_user_prompt = recent
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.as_str())
-        .unwrap_or("");
-
-    let mem_block = build_memory_block_within_budget(
+    let mem_block = active_memory_block(
         pinned_facts,
         project_notes,
         semantic_notes,
-        last_user_prompt,
+        recent,
         memory_budget_tokens,
     );
     if !mem_block.is_empty() {
@@ -142,12 +151,7 @@ pub fn compose_messages(
     out
 }
 
-pub async fn summarize_older_messages(
-    client: &OllamaClient,
-    model: &str,
-    prev_summary: Option<&str>,
-    older: &[ChatMessage],
-) -> Result<String> {
+fn build_compaction_prompt(prev_summary: Option<&str>, older: &[ChatMessage]) -> (Vec<ChatMessage>, String) {
     let mut payload = String::new();
     if let Some(card) = prev_summary {
         payload.push_str("Текущая карточка состояния:\n");
@@ -189,13 +193,23 @@ pub async fn summarize_older_messages(
         },
     ];
 
+    (prompt, fallback_source)
+}
+
+pub async fn summarize_older_messages(
+    client: &OllamaClient,
+    model: &str,
+    prev_summary: Option<&str>,
+    older: &[ChatMessage],
+) -> Result<String> {
+    let (prompt, fallback_source) = build_compaction_prompt(prev_summary, older);
     let new_card = client.chat(model, &prompt).await?;
     let cleaned = new_card.trim();
 
     if !cleaned.is_empty() {
         Ok(cleaned.chars().take(MAX_SUMMARY_CHARS).collect())
     } else if let Some(existing) = prev_summary {
-        Ok(existing.to_string())
+        Ok(existing.chars().take(MAX_SUMMARY_CHARS).collect())
     } else {
         let fallback: String = fallback_source.chars().take(1200).collect();
         Ok(format!(

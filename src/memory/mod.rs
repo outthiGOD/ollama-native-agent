@@ -80,10 +80,14 @@ impl ChatMemory {
         );
 
         let tmp_path = mem.tmp_storage_path();
+        let bak_path = mem.bak_storage_path();
 
         if mem.storage_path.exists() {
             if tmp_path.exists() {
                 let _ = fs::remove_file(&tmp_path);
+            }
+            if bak_path.exists() {
+                let _ = fs::remove_file(&bak_path);
             }
 
             let raw = fs::read_to_string(&mem.storage_path).with_context(|| {
@@ -105,6 +109,18 @@ impl ChatMemory {
                 mem.semantic_notes = data.semantic_notes;
                 mem.project_notes = data.project_notes;
             }
+        } else if bak_path.exists() {
+            if let Ok(raw) = fs::read_to_string(&bak_path) {
+                if let Ok(data) = serde_json::from_str::<PersistedMemoryData>(&raw) {
+                    mem.pinned_facts = data.pinned_facts;
+                    mem.summary = data.summary;
+                    mem.recent = data.recent;
+                    mem.semantic_notes = data.semantic_notes;
+                    mem.project_notes = data.project_notes;
+                    let _ = mem.save_to_disk();
+                }
+            }
+            let _ = fs::remove_file(&bak_path);
         } else if tmp_path.exists() {
             if let Ok(raw) = fs::read_to_string(&tmp_path) {
                 if let Ok(data) = serde_json::from_str::<PersistedMemoryData>(&raw) {
@@ -141,6 +157,7 @@ impl ChatMemory {
 
         let json = serde_json::to_string_pretty(&payload)?;
         let tmp_path = self.tmp_storage_path();
+        let bak_path = self.bak_storage_path();
 
         fs::write(&tmp_path, json).with_context(|| {
             format!(
@@ -149,21 +166,34 @@ impl ChatMemory {
             )
         })?;
 
+        if bak_path.exists() {
+            let _ = fs::remove_file(&bak_path);
+        }
+
         if self.storage_path.exists() {
-            fs::remove_file(&self.storage_path).with_context(|| {
+            fs::rename(&self.storage_path, &bak_path).with_context(|| {
                 format!(
-                    "Не удалось заменить старый файл памяти: {}",
+                    "Не удалось создать резервную копию файла памяти: {}",
                     self.storage_path.display()
                 )
             })?;
         }
 
-        fs::rename(&tmp_path, &self.storage_path).with_context(|| {
-            format!(
-                "Не удалось переместить временный файл памяти в {}",
-                self.storage_path.display()
-            )
-        })?;
+        if let Err(err) = fs::rename(&tmp_path, &self.storage_path) {
+            if bak_path.exists() && !self.storage_path.exists() {
+                let _ = fs::rename(&bak_path, &self.storage_path);
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "Не удалось переместить временный файл памяти в {}",
+                    self.storage_path.display()
+                )
+            });
+        }
+
+        if bak_path.exists() {
+            let _ = fs::remove_file(&bak_path);
+        }
 
         Ok(())
     }
@@ -174,6 +204,38 @@ impl ChatMemory {
         PathBuf::from(os_str)
     }
 
+    fn bak_storage_path(&self) -> PathBuf {
+        let mut os_str = self.storage_path.as_os_str().to_os_string();
+        os_str.push(".bak");
+        PathBuf::from(os_str)
+    }
+
+    fn active_chars(&self) -> usize {
+        total_active_chars(
+            &self.pinned_facts,
+            &self.project_notes,
+            &self.semantic_notes,
+            self.summary.as_ref(),
+            &self.recent,
+            self.memory_budget_tokens,
+        )
+    }
+
+    fn add_note_to(
+        &mut self,
+        list: &mut Vec<MemoryNote>,
+        prefix: &str,
+        content: impl Into<String>,
+    ) -> Result<bool> {
+        let text = content.into().trim().to_string();
+        if text.is_empty() {
+            return Ok(false);
+        }
+        let updated = upsert_note(list, prefix, text);
+        self.save_to_disk()?;
+        Ok(updated)
+    }
+
     pub fn push(&mut self, role: impl Into<String>, content: impl Into<String>) {
         self.recent.push(ChatMessage {
             role: role.into(),
@@ -182,33 +244,27 @@ impl ChatMemory {
     }
 
     pub fn add_pinned_fact(&mut self, content: impl Into<String>) -> Result<bool> {
-        let text = content.into().trim().to_string();
-        if text.is_empty() {
-            return Ok(false);
-        }
-        let updated = upsert_note(&mut self.pinned_facts, "pin", text);
-        self.save_to_disk()?;
-        Ok(updated)
+        let facts = std::mem::take(&mut self.pinned_facts);
+        let mut facts = facts;
+        let res = self.add_note_to(&mut facts, "pin", content);
+        self.pinned_facts = facts;
+        res
     }
 
     pub fn add_semantic_note(&mut self, content: impl Into<String>) -> Result<bool> {
-        let text = content.into().trim().to_string();
-        if text.is_empty() {
-            return Ok(false);
-        }
-        let updated = upsert_note(&mut self.semantic_notes, "sem", text);
-        self.save_to_disk()?;
-        Ok(updated)
+        let notes = std::mem::take(&mut self.semantic_notes);
+        let mut notes = notes;
+        let res = self.add_note_to(&mut notes, "sem", content);
+        self.semantic_notes = notes;
+        res
     }
 
     pub fn add_project_note(&mut self, content: impl Into<String>) -> Result<bool> {
-        let text = content.into().trim().to_string();
-        if text.is_empty() {
-            return Ok(false);
-        }
-        let updated = upsert_note(&mut self.project_notes, "prj", text);
-        self.save_to_disk()?;
-        Ok(updated)
+        let notes = std::mem::take(&mut self.project_notes);
+        let mut notes = notes;
+        let res = self.add_note_to(&mut notes, "prj", content);
+        self.project_notes = notes;
+        res
     }
 
     pub fn forget(&mut self, query: &str) -> Result<Vec<String>> {
@@ -236,26 +292,12 @@ impl ChatMemory {
     }
 
     pub fn record_stream_stats(&mut self, stats: &StreamStats) {
-        let current_chars = total_active_chars(
-            &self.pinned_facts,
-            &self.project_notes,
-            &self.semantic_notes,
-            self.summary.as_ref(),
-            &self.recent,
-            self.memory_budget_tokens,
-        );
+        let current_chars = self.active_chars();
         self.tokens.record_stream_stats(stats, current_chars);
     }
 
     pub fn usage(&self) -> MemoryUsage {
-        let current_chars = total_active_chars(
-            &self.pinned_facts,
-            &self.project_notes,
-            &self.semantic_notes,
-            self.summary.as_ref(),
-            &self.recent,
-            self.memory_budget_tokens,
-        );
+        let current_chars = self.active_chars();
         let (used_tokens_est, has_real_tokens) = self.tokens.estimated_tokens(current_chars);
         let usage_ratio = used_tokens_est as f64 / self.context_limit_tokens as f64;
 

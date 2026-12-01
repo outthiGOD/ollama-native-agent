@@ -118,40 +118,17 @@ fn parse_override_command(rest: &str) -> Option<(TaskProfile, ProfileOverride, b
     Some((prof, ov, bind_to_model))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let client = OllamaClient::new("http://localhost:11434");
-    let models_with_sizes = client.list_models_with_sizes().await?;
-
-    if models_with_sizes.is_empty() {
-        println!("В Ollama не найдено установленных моделей. Установите модель командой `ollama pull <имя>` и попробуйте снова.");
-        return Ok(());
-    }
-
-    let (selected_model, model_sizes_bytes) =
-        prompt_model_selection(&client, &models_with_sizes).await?;
-
-    let context_limit_tokens = 4096;
-    let compress_threshold = 0.70;
-    let keep_last = 4;
-    let memory_budget_tokens = 500;
-    let storage_path = "data/memory/memory_state.json";
-
-    let mut memory = ChatMemory::load_or_init(
-        context_limit_tokens,
-        compress_threshold,
-        keep_last,
-        memory_budget_tokens,
-        storage_path,
-    )?;
-
-    let mut calibration = CalibrationStore::load_or_init();
-    let mut overrides = OverrideStore::load_or_init();
+async fn run_chat_loop(
+    client: &OllamaClient,
+    selected_model: &str,
+    model_sizes_bytes: &HashMap<String, u64>,
+    memory: &mut ChatMemory,
+    calibration: &mut CalibrationStore,
+    overrides: &mut OverrideStore,
+) -> Result<()> {
     let mut previous_ctx: Option<u32> = None;
     let mut last_profile: Option<TaskProfile> = None;
     let mut last_assistant_reply: Option<String> = None;
-
-    print_startup_banner(&selected_model, &memory, compress_threshold, keep_last);
 
     loop {
         print!("Вы > ");
@@ -159,6 +136,7 @@ async fn main() -> Result<()> {
 
         let mut user_input = String::new();
         if io::stdin().read_line(&mut user_input)? == 0 {
+            memory.save_to_disk()?;
             break;
         }
         let text = user_input.trim();
@@ -269,10 +247,10 @@ async fn main() -> Result<()> {
                 selected_model
             );
             let cal = run_calibration(
-                &client,
-                &selected_model,
-                &model_sizes_bytes,
-                &mut calibration,
+                client,
+                selected_model,
+                model_sizes_bytes,
+                calibration,
             )
             .await?;
             println!(
@@ -293,7 +271,7 @@ async fn main() -> Result<()> {
             };
 
             let model_opt = if bind_to_model {
-                Some(selected_model.as_str())
+                Some(selected_model)
             } else {
                 None
             };
@@ -302,7 +280,7 @@ async fn main() -> Result<()> {
                 "[Сохранено переопределение для профиля '{}' ({})]\n",
                 prof.label(),
                 if bind_to_model {
-                    &selected_model
+                    selected_model
                 } else {
                     "все модели"
                 }
@@ -319,7 +297,7 @@ async fn main() -> Result<()> {
             let bind_to_model = parts.iter().any(|t| t.eq_ignore_ascii_case("model"));
             let prof = parts.iter().find_map(|t| TaskProfile::from_label(t));
             let model_opt = if bind_to_model {
-                Some(selected_model.as_str())
+                Some(selected_model)
             } else {
                 None
             };
@@ -338,15 +316,15 @@ async fn main() -> Result<()> {
         let running_models = client.list_running_models().await.unwrap_or_default();
         let current_usage = memory.usage();
         let plan = tune_for_turn_v2(
-            &selected_model,
+            selected_model,
             text,
             current_usage.used_tokens_est,
             previous_ctx,
             last_profile,
             &running_models,
-            &model_sizes_bytes,
-            &calibration,
-            &overrides,
+            model_sizes_bytes,
+            calibration,
+            overrides,
         );
 
         let mut active_opts: ModelOptions = plan.options.clone();
@@ -406,7 +384,7 @@ async fn main() -> Result<()> {
 
         let stream_res = client
             .chat_stream_with_tuning(
-                &selected_model,
+                selected_model,
                 &messages_to_send,
                 Some(&active_opts),
                 Some(plan.keep_alive.as_str()),
@@ -437,7 +415,7 @@ async fn main() -> Result<()> {
 
                 client
                     .chat_stream_with_tuning(
-                        &selected_model,
+                        selected_model,
                         &messages_to_send,
                         Some(&active_opts),
                         Some("2m"),
@@ -458,7 +436,7 @@ async fn main() -> Result<()> {
         println!("\n");
 
         let live_ema = calibration
-            .observe_turn_performance(&selected_model, &stats, &model_sizes_bytes)
+            .observe_turn_performance(selected_model, &stats, model_sizes_bytes)
             .unwrap_or(None);
 
         memory.record_stream_stats(&stats);
@@ -499,7 +477,7 @@ async fn main() -> Result<()> {
         }
         memory.save_to_disk()?;
 
-        if let Some(after_compress) = memory.compress_if_needed(&client, &selected_model).await? {
+        if let Some(after_compress) = memory.compress_if_needed(client, selected_model).await? {
             println!(
                 "[Карточка состояния обновлена и атомарно сохранена: контекст ~{} / {} токенов ({:.1}%)]\n",
                 after_compress.used_tokens_est,
@@ -510,4 +488,50 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = OllamaClient::new("http://localhost:11434");
+    let models_with_sizes = client.list_models_with_sizes().await?;
+
+    if models_with_sizes.is_empty() {
+        println!("В Ollama не найдено установленных моделей. Установите модель командой `ollama pull <имя>` и попробуйте снова.");
+        return Ok(());
+    }
+
+    let (selected_model, model_sizes_bytes) =
+        prompt_model_selection(&client, &models_with_sizes).await?;
+
+    let context_limit_tokens = 4096;
+    let compress_threshold = 0.70;
+    let keep_last = 4;
+    let memory_budget_tokens = 500;
+    let storage_path = "data/memory/memory_state.json";
+
+    let mut memory = ChatMemory::load_or_init(
+        context_limit_tokens,
+        compress_threshold,
+        keep_last,
+        memory_budget_tokens,
+        storage_path,
+    )?;
+
+    let mut calibration = CalibrationStore::load_or_init();
+    let mut overrides = OverrideStore::load_or_init();
+
+    print_startup_banner(&selected_model, &memory, compress_threshold, keep_last);
+
+    let loop_res = run_chat_loop(
+        &client,
+        &selected_model,
+        &model_sizes_bytes,
+        &mut memory,
+        &mut calibration,
+        &mut overrides,
+    )
+    .await;
+
+    let _ = memory.save_to_disk();
+    loop_res
 }

@@ -30,15 +30,85 @@ pub struct CalibrationStore {
     pub models: HashMap<String, ModelCalibration>,
 }
 
+fn calc_tok_per_sec(
+    tokens: Option<u64>,
+    default_tokens: u64,
+    duration_ns: Option<u64>,
+    fallback_secs: f64,
+) -> f64 {
+    let tok_count = tokens.unwrap_or(default_tokens).max(1) as f64;
+    if let Some(ns) = duration_ns {
+        if ns > 0 {
+            return tok_count / (ns as f64 / 1_000_000_000.0);
+        }
+    }
+    tok_count / fallback_secs.max(0.001)
+}
+
+fn compute_recommended_max_ctx(effective_tps: f64, avail_mb: u64, bill: f32) -> u32 {
+    if effective_tps < 6.0 || avail_mb < 4500 || bill >= 24.0 {
+        4096
+    } else if effective_tps < 14.0 || avail_mb < 8500 || bill >= 12.0 {
+        8192
+    } else if avail_mb < 16000 {
+        16384
+    } else {
+        24576
+    }
+}
+
+fn compute_predict_scale(effective_tps: f64, burst_tps: f64) -> f32 {
+    if effective_tps < 6.0 {
+        0.75
+    } else if effective_tps < 14.0 {
+        0.90
+    } else if burst_tps >= 35.0 {
+        1.15
+    } else {
+        1.0
+    }
+}
+
+fn detect_tuning_context(
+    model_name: &str,
+    model_sizes_bytes: &HashMap<String, u64>,
+) -> (SystemMemoryInfo, f32) {
+    let mem = SystemMemoryInfo::detect(&[]);
+    let bill = estimate_model_billions(model_name, model_sizes_bytes.get(model_name).copied());
+    (mem, bill)
+}
+
 impl CalibrationStore {
     pub fn load_or_init() -> Self {
         let path = PathBuf::from(CALIBRATION_PATH);
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(store) = serde_json::from_str::<Self>(&raw) {
-                return store;
+        let tmp_path = Self::tmp_path(&path);
+
+        if path.exists() {
+            if tmp_path.exists() {
+                let _ = fs::remove_file(&tmp_path);
             }
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(store) = serde_json::from_str::<Self>(&raw) {
+                    return store;
+                }
+            }
+        } else if tmp_path.exists() {
+            if let Ok(raw) = fs::read_to_string(&tmp_path) {
+                if let Ok(store) = serde_json::from_str::<Self>(&raw) {
+                    let _ = fs::rename(&tmp_path, &path);
+                    return store;
+                }
+            }
+            let _ = fs::remove_file(&tmp_path);
         }
+
         Self::default()
+    }
+
+    fn tmp_path(path: &PathBuf) -> PathBuf {
+        let mut os_str = path.as_os_string().to_os_string();
+        os_str.push(".tmp");
+        PathBuf::from(os_str)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -49,8 +119,19 @@ impl CalibrationStore {
             })?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(&path, json)
-            .with_context(|| format!("Не удалось записать файл калибровки: {}", path.display()))?;
+        let tmp = Self::tmp_path(&path);
+
+        fs::write(&tmp, json)
+            .with_context(|| format!("Не удалось записать временный файл калибровки: {}", tmp.display()))?;
+
+        if path.exists() {
+            fs::remove_file(&path)
+                .with_context(|| format!("Не удалось удалить старый файл калибровки: {}", path.display()))?;
+        }
+
+        fs::rename(&tmp, &path)
+            .with_context(|| format!("Не удалось переместить файл калибровки в {}", path.display()))?;
+
         Ok(())
     }
 
@@ -74,8 +155,7 @@ impl CalibrationStore {
             return Ok(None);
         }
 
-        let mem = SystemMemoryInfo::detect(&[]);
-        let bill = estimate_model_billions(model_name, model_sizes_bytes.get(model_name).copied());
+        let (mem, bill) = detect_tuning_context(model_name, model_sizes_bytes);
         let alpha = 0.25;
 
         let entry = self
@@ -113,25 +193,8 @@ impl CalibrationStore {
         }
 
         let effective_tps = new_ema.min(entry.long_tok_per_sec.max(new_ema * 0.8));
-        entry.recommended_max_ctx = if effective_tps < 6.0 || mem.avail_mb < 4500 || bill >= 24.0 {
-            4096
-        } else if effective_tps < 14.0 || mem.avail_mb < 8500 || bill >= 12.0 {
-            8192
-        } else if mem.avail_mb < 16000 {
-            16384
-        } else {
-            24576
-        };
-
-        entry.predict_scale = if effective_tps < 6.0 {
-            0.75
-        } else if effective_tps < 14.0 {
-            0.90
-        } else if effective_tps >= 35.0 {
-            1.15
-        } else {
-            1.0
-        };
+        entry.recommended_max_ctx = compute_recommended_max_ctx(effective_tps, mem.avail_mb, bill);
+        entry.predict_scale = compute_predict_scale(effective_tps, new_ema);
 
         let ret = Some(new_ema);
         self.save()?;
@@ -162,17 +225,13 @@ pub async fn run_calibration(
     let (_, stats_short) = client
         .chat_stream_with_tuning(model_name, &short_msgs, Some(&short_opts), Some("10m"), |_| Ok(()))
         .await?;
-    let elapsed_short = t0.elapsed().as_secs_f64().max(0.001);
-    let short_tokens = stats_short.completion_tokens.unwrap_or(64).max(1) as f64;
-    let short_tok_per_sec = if let Some(ns) = stats_short.eval_duration_ns {
-        if ns > 0 {
-            short_tokens / (ns as f64 / 1_000_000_000.0)
-        } else {
-            short_tokens / elapsed_short
-        }
-    } else {
-        short_tokens / elapsed_short
-    };
+    let elapsed_short = t0.elapsed().as_secs_f64();
+    let short_tok_per_sec = calc_tok_per_sec(
+        stats_short.completion_tokens,
+        64,
+        stats_short.eval_duration_ns,
+        elapsed_short,
+    );
 
     let long_opts = ModelOptions {
         num_ctx: Some(8192),
@@ -193,55 +252,28 @@ pub async fn run_calibration(
     let (_, stats_long) = client
         .chat_stream_with_tuning(model_name, &long_msgs, Some(&long_opts), Some("10m"), |_| Ok(()))
         .await?;
-    let elapsed_long = t1.elapsed().as_secs_f64().max(0.001);
-    let long_tokens = stats_long.completion_tokens.unwrap_or(128).max(1) as f64;
-    let long_tok_per_sec = if let Some(ns) = stats_long.eval_duration_ns {
-        if ns > 0 {
-            long_tokens / (ns as f64 / 1_000_000_000.0)
-        } else {
-            long_tokens / elapsed_long
-        }
-    } else {
-        long_tokens / elapsed_long
-    };
+    let elapsed_long = t1.elapsed().as_secs_f64();
+    let long_tok_per_sec = calc_tok_per_sec(
+        stats_long.completion_tokens,
+        128,
+        stats_long.eval_duration_ns,
+        elapsed_long,
+    );
 
-    let prompt_tokens = stats_long.prompt_tokens.unwrap_or(0) as f64;
-    let prompt_tok_per_sec = if prompt_tokens > 0.0 {
-        if let Some(p_ns) = stats_long.prompt_eval_duration_ns {
-            if p_ns > 0 {
-                prompt_tokens / (p_ns as f64 / 1_000_000_000.0)
-            } else {
-                prompt_tokens / elapsed_long
-            }
-        } else {
-            prompt_tokens / elapsed_long
-        }
+    let prompt_tok_per_sec = if stats_long.prompt_tokens.unwrap_or(0) > 0 {
+        calc_tok_per_sec(
+            stats_long.prompt_tokens,
+            1,
+            stats_long.prompt_eval_duration_ns,
+            elapsed_long,
+        )
     } else {
         0.0
     };
 
-    let mem = SystemMemoryInfo::detect(&[]);
-    let bill = estimate_model_billions(model_name, model_sizes_bytes.get(model_name).copied());
-
-    let recommended_max_ctx: u32 = if long_tok_per_sec < 6.0 || mem.avail_mb < 4500 || bill >= 24.0 {
-        4096
-    } else if long_tok_per_sec < 14.0 || mem.avail_mb < 8500 || bill >= 12.0 {
-        8192
-    } else if mem.avail_mb < 16000 {
-        16384
-    } else {
-        24576
-    };
-
-    let predict_scale: f32 = if long_tok_per_sec < 6.0 {
-        0.75
-    } else if long_tok_per_sec < 14.0 {
-        0.90
-    } else if short_tok_per_sec >= 35.0 {
-        1.15
-    } else {
-        1.0
-    };
+    let (mem, bill) = detect_tuning_context(model_name, model_sizes_bytes);
+    let recommended_max_ctx = compute_recommended_max_ctx(long_tok_per_sec, mem.avail_mb, bill);
+    let predict_scale = compute_predict_scale(long_tok_per_sec, short_tok_per_sec);
 
     let record = ModelCalibration {
         model_name: model_name.to_string(),

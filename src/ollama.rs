@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
+use std::time::Duration;
+
+const CONNECT_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ModelOptions {
@@ -33,6 +36,7 @@ pub struct StreamStats {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunningModel {
+    #[allow(dead_code)]
     pub name: String,
     #[serde(default)]
     pub size: u64,
@@ -92,25 +96,63 @@ pub struct OllamaClient {
 
 impl OllamaClient {
     pub fn new(base_url: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Self {
             base_url: base_url.into(),
-            http: reqwest::Client::new(),
+            http,
         }
     }
 
-    pub async fn list_models_with_sizes(&self) -> Result<Vec<(String, u64)>> {
-        let url = format!("{}/api/tags", self.base_url);
-        let resp: TagsResponse = self
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        connect_err: &str,
+        status_err: &str,
+        parse_err: &str,
+    ) -> Result<T> {
+        let url = format!("{}{}", self.base_url, path);
+        let resp = self
             .http
             .get(&url)
             .send()
             .await
-            .context("Не удалось подключиться к Ollama. Проверьте, запущен ли сервис.")?
+            .with_context(|| connect_err.to_string())?
             .error_for_status()
-            .context("Ollama вернула ошибку при запросе списка моделей")?
-            .json()
+            .with_context(|| status_err.to_string())?;
+
+        resp.json().await.with_context(|| parse_err.to_string())
+    }
+
+    async fn post_chat_raw<B: Serialize + ?Sized>(
+        &self,
+        body: &B,
+        send_err: &str,
+        status_err: &str,
+    ) -> Result<reqwest::Response> {
+        let url = format!("{}/api/chat", self.base_url);
+        self.http
+            .post(&url)
+            .json(body)
+            .send()
             .await
-            .context("Не удалось разобрать JSON со списком моделей")?;
+            .with_context(|| send_err.to_string())?
+            .error_for_status()
+            .with_context(|| status_err.to_string())
+    }
+
+    pub async fn list_models_with_sizes(&self) -> Result<Vec<(String, u64)>> {
+        let resp: TagsResponse = self
+            .get_json(
+                "/api/tags",
+                "Не удалось подключиться к Ollama. Проверьте, запущен ли сервис.",
+                "Ollama вернула ошибку при запросе списка моделей",
+                "Не удалось разобрать JSON со списком моделей",
+            )
+            .await?;
 
         Ok(resp.models.into_iter().map(|m| (m.name, m.size)).collect())
     }
@@ -125,18 +167,14 @@ impl OllamaClient {
 
     /// Возвращает список загруженных в память/VRAM моделей через `/api/ps`.
     pub async fn list_running_models(&self) -> Result<Vec<RunningModel>> {
-        let url = format!("{}/api/ps", self.base_url);
         let resp: PsResponse = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .context("Не удалось запросить активные модели в Ollama /api/ps")?
-            .error_for_status()
-            .context("Ollama вернула ошибку при запросе /api/ps")?
-            .json()
-            .await
-            .context("Не удалось разобрать JSON ответа /api/ps")?;
+            .get_json(
+                "/api/ps",
+                "Не удалось запросить активные модели в Ollama /api/ps",
+                "Ollama вернула ошибку при запросе /api/ps",
+                "Не удалось разобрать JSON ответа /api/ps",
+            )
+            .await?;
 
         Ok(resp.models)
     }
@@ -157,7 +195,6 @@ impl OllamaClient {
         options: Option<&ModelOptions>,
         keep_alive: Option<&str>,
     ) -> Result<String> {
-        let url = format!("{}/api/chat", self.base_url);
         let req_body = ChatRequest {
             model,
             messages,
@@ -167,14 +204,12 @@ impl OllamaClient {
         };
 
         let resp: ChatResponse = self
-            .http
-            .post(&url)
-            .json(&req_body)
-            .send()
-            .await
-            .context("Ошибка отправки запроса в Ollama /api/chat")?
-            .error_for_status()
-            .context("Ollama вернула ошибку во время генерации ответа")?
+            .post_chat_raw(
+                &req_body,
+                "Ошибка отправки запроса в Ollama /api/chat",
+                "Ollama вернула ошибку во время генерации ответа",
+            )
+            .await?
             .json()
             .await
             .context("Не удалось разобрать ответ модели")?;
@@ -194,7 +229,6 @@ impl OllamaClient {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let url = format!("{}/api/chat", self.base_url);
         let req_body = ChatRequest {
             model,
             messages,
@@ -204,14 +238,12 @@ impl OllamaClient {
         };
 
         let mut resp = self
-            .http
-            .post(&url)
-            .json(&req_body)
-            .send()
-            .await
-            .context("Ошибка отправки потокового запроса в Ollama /api/chat")?
-            .error_for_status()
-            .context("Ollama вернула ошибку при потоковой генерации")?;
+            .post_chat_raw(
+                &req_body,
+                "Ошибка отправки потокового запроса в Ollama /api/chat",
+                "Ollama вернула ошибку при потоковой генерации",
+            )
+            .await?;
 
         let mut buffer = String::new();
         let mut full_reply = String::new();

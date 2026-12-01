@@ -1,6 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NOTE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryNote {
@@ -11,14 +14,18 @@ pub struct MemoryNote {
     pub updated_at: DateTime<Utc>,
 }
 
+fn next_note_id(prefix: &str, now: &DateTime<Utc>) -> String {
+    let seq = NOTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}_{}_{}", prefix, now.timestamp_millis(), seq)
+}
+
 pub fn upsert_note(list: &mut Vec<MemoryNote>, prefix: &str, text: String) -> bool {
     let now = Utc::now();
     let new_tags = extract_tags(&text);
     let new_lower = text.to_lowercase();
 
     if let Some(existing) = list.iter_mut().find(|n| {
-        let old_lower = n.content.to_lowercase();
-        if old_lower == new_lower {
+        if n.content.to_lowercase() == new_lower {
             return true;
         }
         let overlap = tag_overlap_ratio(&n.tags, &new_tags);
@@ -31,7 +38,7 @@ pub fn upsert_note(list: &mut Vec<MemoryNote>, prefix: &str, text: String) -> bo
     }
 
     list.push(MemoryNote {
-        id: format!("{}_{}", prefix, now.timestamp_millis()),
+        id: next_note_id(prefix, &now),
         content: text,
         tags: new_tags,
         created_at: now,
@@ -53,6 +60,24 @@ pub fn remove_matching_notes(
         out.push(format!("[{}] {}", n.id, n.content));
     }
     list.retain(|n| !matches(n));
+}
+
+fn rank_notes<'a>(
+    notes: &'a [MemoryNote],
+    label: &str,
+    layer_bonus: i64,
+    query_tokens: &[String],
+    now: &DateTime<Utc>,
+    out: &mut Vec<(i64, String)>,
+) {
+    for note in notes {
+        let rel = relevance_score(&note.content, &note.tags, query_tokens) as i64 * 10;
+        let recency = recency_bonus(&note.updated_at, now);
+        out.push((
+            rel + recency + layer_bonus,
+            format!("[{}] {}", label, note.content),
+        ));
+    }
 }
 
 pub fn build_memory_block_within_budget(
@@ -79,18 +104,15 @@ pub fn build_memory_block_within_budget(
     }
 
     let mut ranked: Vec<(i64, String)> = Vec::new();
-
-    for note in project_notes {
-        let rel = relevance_score(&note.content, &note.tags, &query_tokens) as i64 * 10;
-        let recency = recency_bonus(&note.updated_at, &now);
-        ranked.push((rel + recency + 15, format!("[Проект] {}", note.content)));
-    }
-
-    for note in semantic_notes {
-        let rel = relevance_score(&note.content, &note.tags, &query_tokens) as i64 * 10;
-        let recency = recency_bonus(&note.updated_at, &now);
-        ranked.push((rel + recency + 5, format!("[Факт] {}", note.content)));
-    }
+    rank_notes(
+        project_notes,
+        "Проект",
+        15,
+        &query_tokens,
+        &now,
+        &mut ranked,
+    );
+    rank_notes(semantic_notes, "Факт", 5, &query_tokens, &now, &mut ranked);
 
     ranked.sort_by(|a, b| b.0.cmp(&a.0));
 
@@ -133,21 +155,37 @@ fn recency_bonus(updated_at: &DateTime<Utc>, now: &DateTime<Utc>) -> i64 {
 }
 
 pub fn extract_tags(text: &str) -> Vec<String> {
-    text.to_lowercase()
+    let lower = text.to_lowercase();
+    let mut seen = HashSet::new();
+    let mut tags = Vec::new();
+
+    for w in lower
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/' && c != '\\')
         .filter(|w| w.chars().count() >= 3)
-        .take(32)
-        .map(|w| w.to_string())
-        .collect()
+    {
+        if seen.insert(w) {
+            tags.push(w.to_string());
+            if tags.len() >= 32 {
+                break;
+            }
+        }
+    }
+
+    tags
 }
 
 fn relevance_score(content: &str, tags: &[String], query_tokens: &[String]) -> usize {
+    if query_tokens.is_empty() {
+        return 0;
+    }
+    let tag_set: HashSet<&str> = tags.iter().map(|t| t.as_str()).collect();
     let lower = content.to_lowercase();
     let mut score = 0;
+
     for q in query_tokens {
-        if tags.iter().any(|t| t == q) {
+        if tag_set.contains(q.as_str()) {
             score += 3;
-        } else if lower.contains(q) {
+        } else if lower.contains(q.as_str()) {
             score += 1;
         }
     }

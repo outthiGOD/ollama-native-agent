@@ -1,10 +1,38 @@
 use super::profile::TaskProfile;
 
+const DISK_TOUCH_MARKERS: &[&str] = &[
+    "файл",
+    "проект",
+    "папк",
+    "директори",
+    "прочитай",
+    "прочитать",
+    "сохрани",
+    "сохранить",
+    "запиши",
+    "записать",
+    "открой",
+    "открыть",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolRisk {
+    ReadOnly,
+    Mutating,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolSpec {
     pub name: &'static str,
     pub category: &'static str,
+    pub risk: ToolRisk,
     pub max_output_chars: usize,
+}
+
+impl ToolSpec {
+    pub const fn requires_confirmation(self) -> bool {
+        matches!(self.risk, ToolRisk::Mutating)
+    }
 }
 
 #[allow(dead_code)]
@@ -12,21 +40,25 @@ pub const ALL_TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "fs_search",
         category: "files",
+        risk: ToolRisk::ReadOnly,
         max_output_chars: 4000,
     },
     ToolSpec {
         name: "fs_read",
         category: "files",
+        risk: ToolRisk::ReadOnly,
         max_output_chars: 8000,
     },
     ToolSpec {
         name: "fs_write",
         category: "files",
+        risk: ToolRisk::Mutating,
         max_output_chars: 2000,
     },
     ToolSpec {
         name: "web_search",
         category: "web",
+        risk: ToolRisk::ReadOnly,
         max_output_chars: 6000,
     },
 ];
@@ -47,11 +79,7 @@ pub fn prune_tools_for_turn(profile: TaskProfile, prompt_text: &str) -> Vec<Tool
             .filter(|t| t.name == "fs_search" || t.name == "fs_read")
             .collect(),
         TaskProfile::Code => {
-            let touches_disk = lower.contains("файл")
-                || lower.contains("проект")
-                || lower.contains("папк")
-                || lower.contains("прочитай")
-                || lower.contains("сохрани");
+            let touches_disk = DISK_TOUCH_MARKERS.iter().any(|m| lower.contains(m));
             if touches_disk {
                 ALL_TOOLS
                     .iter()
@@ -65,6 +93,15 @@ pub fn prune_tools_for_turn(profile: TaskProfile, prompt_text: &str) -> Vec<Tool
     }
 }
 
+fn take_tail_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total = s.chars().count();
+    let skip = total.saturating_sub(max_chars);
+    s.chars().skip(skip).collect()
+}
+
 /// Жёстко ограничивает объём вывода инструмента перед попаданием в контекст модели,
 /// сохраняя начало и хвост вывода.
 #[allow(dead_code)]
@@ -74,18 +111,13 @@ pub fn truncate_tool_output(raw: &str, max_chars: usize) -> String {
         return raw.to_string();
     }
 
-    let head_len = (max_chars as f64 * 0.70) as usize;
-    let tail_len = max_chars.saturating_sub(head_len + 80);
+    let marker_overhead = 80usize.min(max_chars / 3);
+    let usable = max_chars.saturating_sub(marker_overhead);
+    let head_len = ((usable as f64) * 0.70).round() as usize;
+    let tail_len = usable.saturating_sub(head_len);
 
     let head: String = raw.chars().take(head_len).collect();
-    let tail: String = raw
-        .chars()
-        .rev()
-        .take(tail_len)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let tail = take_tail_chars(raw, tail_len);
 
     let omitted = total_chars.saturating_sub(head_len + tail_len);
     format!(

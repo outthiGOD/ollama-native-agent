@@ -1,5 +1,12 @@
 use super::hardware::SystemMemoryInfo;
+use super::profile_lexicon::{
+    ANCHOR_PREFIXES, ARTIFACT_NOUNS, CODE_ACTION_VERBS, CODE_EXTENSIONS, CODE_PHRASES,
+    CONTINUATION_PREFIXES, DETAILED_RESPONSE_MARKERS, DIRECT_CODE_TOKENS, FILE_ANALYSIS_MARKERS,
+    PROGRAMMING_LANGUAGES, SHORT_CHAT_EXCLUDED_MARKERS, WEB_MARKERS,
+};
 use serde::{Deserialize, Serialize};
+
+const CHARS_PER_TOKEN: f64 = 3.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TaskProfile {
@@ -31,52 +38,7 @@ impl TaskProfile {
 }
 
 fn has_code_or_file_extension(lower: &str) -> bool {
-    let extensions = [
-        ".rs",
-        ".py",
-        ".js",
-        ".jsx",
-        ".ts",
-        ".tsx",
-        ".go",
-        ".c",
-        ".cpp",
-        ".cc",
-        ".h",
-        ".hpp",
-        ".cs",
-        ".java",
-        ".kt",
-        ".swift",
-        ".rb",
-        ".php",
-        ".html",
-        ".htm",
-        ".css",
-        ".scss",
-        ".sql",
-        ".json",
-        ".yaml",
-        ".yml",
-        ".toml",
-        ".xml",
-        ".ini",
-        ".cfg",
-        ".conf",
-        ".env",
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".ps1",
-        ".psm1",
-        ".bat",
-        ".cmd",
-        ".md",
-        ".txt",
-        ".dockerfile",
-    ];
-
-    for ext in extensions {
+    for ext in CODE_EXTENSIONS {
         if let Some(pos) = lower.find(ext) {
             let after = lower[pos + ext.len()..].chars().next();
             let valid_end = match after {
@@ -92,181 +54,28 @@ fn has_code_or_file_extension(lower: &str) -> bool {
     false
 }
 
+fn has_explicit_code_markers(lower: &str) -> bool {
+    DIRECT_CODE_TOKENS.iter().any(|t| lower.contains(t))
+        || CODE_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+fn has_action_with_target(lower: &str, targets: &[&str]) -> bool {
+    targets.iter().any(|t| lower.contains(t)) && CODE_ACTION_VERBS.iter().any(|v| lower.contains(v))
+}
+
 fn asks_for_code_or_artifact_file(lower: &str) -> bool {
-    let direct_code_tokens = [
-        "код",
-        "code",
-        "скрипт",
-        "script",
-        "функц",
-        "класс",
-        "компонент",
-        "верстк",
-        "вёрстк",
-        "html",
-        "css",
-        "json",
-        "sql",
-        "regex",
-        "регулярк",
-    ];
-    if direct_code_tokens.iter().any(|t| lower.contains(t)) {
-        return true;
-    }
-
-    let code_phrases = [
-        "напиши код",
-        "написать код",
-        "код на ",
-        "код для ",
-        "напиши на ",
-        "написать на ",
-        "сделай скрипт",
-        "напиши скрипт",
-        "написать скрипт",
-        "напиши функцию",
-        "написать функцию",
-        "напиши класс",
-        "написать класс",
-        "напиши программу",
-        "написать программу",
-        "напиши запрос",
-        "sql запрос",
-        "регулярное выражение",
-        "компонент",
-        "исправь код",
-        "поправь код",
-        "допиши код",
-        "рефактор",
-        "оптимизируй код",
-        "напиши конфиг",
-        "сделай конфиг",
-        "напиши файл",
-        "создай файл",
-        "сгенерируй файл",
-        "выведи полностью",
-        "недописал",
-        "допиши",
-        "write code",
-        "write a script",
-        "create a file",
-        "write a file",
-        "implement ",
-    ];
-
-    if code_phrases.iter().any(|p| lower.contains(p)) {
-        return true;
-    }
-
-    let languages = [
-        "python",
-        "питон",
-        "javascript",
-        "тайпскрипт",
-        "typescript",
-        "golang",
-        "c++",
-        "c#",
-        "java",
-        "kotlin",
-        "swift",
-        "bash",
-        "powershell",
-        "rust",
-    ];
-    let action_verbs = [
-        "напиш",
-        "сдела",
-        "созда",
-        "сгенер",
-        "исправ",
-        "поправ",
-        "допиш",
-        "перепиш",
-        "дай",
-        "покаж",
-        "вывед",
-        "привед",
-        "скин",
-    ];
-
-    let has_lang = languages.iter().any(|l| lower.contains(l));
-    let has_verb = action_verbs.iter().any(|v| lower.contains(v));
-    if has_lang && has_verb {
-        return true;
-    }
-
-    let file_words = ["файл", "файла", "файлу", "файлом", "модуль", "конфиг"];
-    if file_words.iter().any(|f| lower.contains(f)) && has_verb {
-        return true;
-    }
-
-    has_code_or_file_extension(lower)
+    has_explicit_code_markers(lower)
+        || has_action_with_target(lower, PROGRAMMING_LANGUAGES)
+        || has_action_with_target(lower, ARTIFACT_NOUNS)
+        || has_code_or_file_extension(lower)
 }
 
 fn asks_for_web_search(lower: &str) -> bool {
-    let web_markers = [
-        "найди в интернете",
-        "поищи в интернете",
-        "поиск в интернете",
-        "загугли",
-        "погугли",
-        "найди инфу",
-        "найди информацию",
-        "актуальн",
-        "последние новости",
-        "новости",
-        "что нового",
-        "какая версия",
-        "последняя версия",
-        "релиз",
-        "документация",
-        "источник",
-        "источники",
-        "ссылк",
-        "проверь в сети",
-        "в сети",
-        "в вебе",
-        "web search",
-        "search online",
-        "look up",
-        "курс ",
-        "цена ",
-        "расписание",
-        "погода",
-    ];
-
-    web_markers.iter().any(|m| lower.contains(m))
+    WEB_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 fn asks_for_file_analysis(lower: &str) -> bool {
-    let analysis_markers = [
-        "проанализируй",
-        "анализ файл",
-        "разбери файл",
-        "прочитай файл",
-        "содержимое файл",
-        "структура проект",
-        "структура папк",
-        "обзор папк",
-        "обзор проект",
-        "логи",
-        "лог ",
-        "csv",
-        "xlsx",
-        "pdf",
-        "сравни файл",
-        "сравни верси",
-        "найди в файлах",
-        "поиск по файлам",
-        "что в файле",
-        "что в папке",
-        "проверь файл",
-        "парсинг",
-        "распарси",
-    ];
-
-    analysis_markers.iter().any(|m| lower.contains(m))
+    FILE_ANALYSIS_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 /// Проверяет, просит ли пользователь продолжить предыдущий ответ/код/файл.
@@ -276,21 +85,7 @@ pub fn is_continuation_request(prompt_text: &str) -> bool {
         return false;
     }
 
-    let exact_or_prefix = [
-        "продолжай",
-        "продолжи",
-        "дальше",
-        "допиши",
-        "доделай",
-        "недописал",
-        "не дописал",
-        "остановился",
-        "continue",
-        "go on",
-        "keep going",
-    ];
-
-    if exact_or_prefix
+    if CONTINUATION_PREFIXES
         .iter()
         .any(|p| lower == *p || lower.starts_with(p))
     {
@@ -303,22 +98,23 @@ pub fn is_continuation_request(prompt_text: &str) -> bool {
         || lower.contains("с этого места")
 }
 
+fn extract_continuation_anchor<'a>(trimmed: &'a str, lower: &str) -> &'a str {
+    for prefix in ANCHOR_PREFIXES {
+        if let Some(pos) = lower.find(prefix) {
+            let start = pos + prefix.len();
+            if start <= trimmed.len() {
+                return trimmed[start..].trim();
+            }
+        }
+    }
+    ""
+}
+
 /// Формирует усиленный текст запроса для продолжения с сохранением контекста/якоря обрыва.
 pub fn build_continuation_prompt(raw_prompt: &str, last_assistant_tail: Option<&str>) -> String {
     let trimmed = raw_prompt.trim();
     let lower = trimmed.to_lowercase();
-
-    let anchor = if let Some(pos) = lower.find("продолжи с этой строки") {
-        trimmed[pos + "продолжи с этой строки".len()..].trim()
-    } else if let Some(pos) = lower.find("продолжи с этого места") {
-        trimmed[pos + "продолжи с этого места".len()..].trim()
-    } else if let Some(pos) = lower.find("продолжи с ") {
-        trimmed[pos + "продолжи с ".len()..].trim()
-    } else if let Some(pos) = lower.find("продолжай с ") {
-        trimmed[pos + "продолжай с ".len()..].trim()
-    } else {
-        ""
-    };
+    let anchor = extract_continuation_anchor(trimmed, &lower);
 
     if !anchor.is_empty() {
         format!(
@@ -404,6 +200,20 @@ pub fn apply_ctx_hysteresis(
     }
 }
 
+fn hardware_predict_cap(mem: &SystemMemoryInfo, bill: f32) -> i32 {
+    let effective_pressure =
+        mem.avail_mb < 4500 || bill >= 24.0 || mem.vram_share < 0.35 || mem.active_models_count > 1;
+    let moderate_pressure = mem.avail_mb < 8500 || bill >= 12.0 || mem.vram_share < 0.70;
+
+    if effective_pressure {
+        2560
+    } else if moderate_pressure {
+        4096
+    } else {
+        8192
+    }
+}
+
 pub fn compute_num_predict(
     profile: TaskProfile,
     prompt_text: &str,
@@ -415,23 +225,19 @@ pub fn compute_num_predict(
 ) -> i32 {
     let lower = prompt_text.to_lowercase();
     let prompt_chars = prompt_text.chars().count();
-    let est_new_prompt_tokens = (prompt_chars as f64 / 3.5).ceil() as usize;
+    let est_new_prompt_tokens = (prompt_chars as f64 / CHARS_PER_TOKEN).ceil() as usize;
     let total_prompt_est = est_prompt_tokens.saturating_add(est_new_prompt_tokens);
 
-    let wants_detailed = lower.contains("подробн")
-        || lower.contains("полностью")
-        || lower.contains("целиком")
-        || lower.contains("пошагов")
-        || lower.contains("детальн")
+    let wants_detailed = DETAILED_RESPONSE_MARKERS.iter().any(|m| lower.contains(m))
         || is_continuation_request(prompt_text)
         || prompt_chars > 1200;
 
     let is_short_casual = profile == TaskProfile::Chat
         && !wants_detailed
         && prompt_chars < 140
-        && !lower.contains("расскажи")
-        && !lower.contains("объясни")
-        && !lower.contains("список");
+        && !SHORT_CHAT_EXCLUDED_MARKERS
+            .iter()
+            .any(|m| lower.contains(m));
 
     let mut target: i32 = match profile {
         TaskProfile::Code => {
@@ -467,19 +273,7 @@ pub fn compute_num_predict(
     };
 
     target = ((target as f32) * predict_scale.clamp(0.5, 1.5)).round() as i32;
-
-    let effective_pressure =
-        mem.avail_mb < 4500 || bill >= 24.0 || mem.vram_share < 0.35 || mem.active_models_count > 1;
-    let moderate_pressure = mem.avail_mb < 8500 || bill >= 12.0 || mem.vram_share < 0.70;
-
-    let hardware_cap: i32 = if effective_pressure {
-        2560
-    } else if moderate_pressure {
-        4096
-    } else {
-        8192
-    };
-    target = target.min(hardware_cap);
+    target = target.min(hardware_predict_cap(mem, bill));
 
     let reserve_for_prompt = 512usize;
     let available_for_reply =
