@@ -32,11 +32,38 @@ async fn main() -> Result<()> {
         _ => models[0].clone(),
     };
 
-    println!("\nВыбрана модель: {}", selected_model);
-    println!("Команды: /exit — выход, /clear — очистить чат, /summary — показать текущую выжимку\n");
+    let context_limit_tokens = 4096;
+    let compress_threshold = 0.70;
+    let keep_last = 4;
+    let memory_budget_tokens = 400;
+    let storage_path = "data/memory/memory_state.json";
 
-    // Порог ~6000 символов для первого теста сжатия, оставляем последние 4 сообщения
-    let mut memory = ChatMemory::new(6000, 4);
+    let mut memory = ChatMemory::load_or_init(
+        context_limit_tokens,
+        compress_threshold,
+        keep_last,
+        memory_budget_tokens,
+        storage_path,
+    )?;
+
+    println!("\nВыбрана модель: {}", selected_model);
+    println!(
+        "Контекст: ~{} токенов (порог сжатия: {:.0}%, хвост: {} сообщ., бюджет памяти: ~{} ток.)",
+        context_limit_tokens,
+        compress_threshold * 100.0,
+        keep_last,
+        memory_budget_tokens
+    );
+    println!(
+        "Загружено из памяти: карточка={}, свежих сообщ.={}, фактов={}, проектных заметок={}",
+        if memory.summary.is_some() { "да" } else { "нет" },
+        memory.recent.len(),
+        memory.semantic_notes.len(),
+        memory.project_notes.len()
+    );
+    println!(
+        "Команды: /exit — выход, /clear — очистить короткую память, /summary — карточка, /context — загрузка, /memory — слои памяти, /remember <текст>, /project-note <текст>\n"
+    );
 
     loop {
         print!("Вы > ");
@@ -51,33 +78,114 @@ async fn main() -> Result<()> {
             continue;
         }
 
-        match text {
-            "/exit" => break,
-            "/clear" => {
-                memory.clear();
-                println!("[История и выжимка очищены]\n");
-                continue;
+        if text == "/exit" {
+            memory.save_to_disk()?;
+            break;
+        }
+
+        if text == "/clear" {
+            memory.clear_short_term()?;
+            println!("[Короткая память и карточка состояния очищены; долговременные заметки сохранены]\n");
+            continue;
+        }
+
+        if text == "/summary" {
+            match &memory.summary {
+                Some(card) => println!("\n[Карточка состояния]\n{}\n", card),
+                None => println!("\n[Карточка состояния ещё не формировалась]\n"),
             }
-            "/summary" => {
-                match &memory.summary {
-                    Some(s) => println!("\n[Текущая выжимка]\n{}\n", s),
-                    None => println!("\n[Выжимка ещё не формировалась]\n"),
-                }
-                continue;
+            continue;
+        }
+
+        if text == "/context" {
+            let u = memory.usage();
+            println!(
+                "\n[Контекст: ~{} / {} токенов ({:.1}%), источник: {}, свежих сообщ.: {}, карточка: {}, фактов: {}, проект: {}]\n",
+                u.used_tokens_est,
+                u.context_limit_tokens,
+                u.usage_ratio * 100.0,
+                if u.has_real_tokens { "Ollama + дельта" } else { "оценка по символам" },
+                u.recent_messages,
+                if u.has_summary { "есть" } else { "нет" },
+                u.semantic_count,
+                u.project_count
+            );
+            continue;
+        }
+
+        if text == "/memory" {
+            println!("\n[Слои памяти (бюджет подмешивания: ~{} токенов)]", memory.memory_budget_tokens);
+            println!("  Смысловая/эпизодическая память ({}):", memory.semantic_notes.len());
+            for n in &memory.semantic_notes {
+                println!("    - {}", n.content);
             }
-            _ => {}
+            println!("  Проектная память ({}):", memory.project_notes.len());
+            for n in &memory.project_notes {
+                println!("    - {}", n.content);
+            }
+            println!();
+            continue;
+        }
+
+        if let Some(note_text) = text.strip_prefix("/remember ") {
+            memory.add_semantic_note(note_text)?;
+            println!("[Сохранено в смысловую память]\n");
+            continue;
+        }
+
+        if let Some(proj_text) = text.strip_prefix("/project-note ") {
+            memory.add_project_note(proj_text)?;
+            println!("[Сохранено в проектную память]\n");
+            continue;
         }
 
         memory.push("user", text);
 
         let messages_to_send = memory.build_messages();
-        let reply = client.chat(&selected_model, &messages_to_send).await?;
+        print!("\nАссистент > ");
+        io::stdout().flush()?;
 
-        println!("\nАссистент > {}\n", reply);
+        let (reply, stats) = client
+            .chat_stream(&selected_model, &messages_to_send, |piece| {
+                print!("{}", piece);
+                io::stdout().flush()?;
+                Ok(())
+            })
+            .await?;
+
+        println!("\n");
+
+        memory.record_stream_stats(&stats);
+        let usage_after_reply = memory.usage();
+
+        if let (Some(p), Some(c)) = (stats.prompt_tokens, stats.completion_tokens) {
+            println!(
+                "[Токены: промпт {}, ответ {} | контекст ~{} / {} ({:.1}%)]\n",
+                p,
+                c,
+                usage_after_reply.used_tokens_est,
+                usage_after_reply.context_limit_tokens,
+                usage_after_reply.usage_ratio * 100.0
+            );
+        } else {
+            println!(
+                "[Контекст: ~{} / {} токенов ({:.1}%)]\n",
+                usage_after_reply.used_tokens_est,
+                usage_after_reply.context_limit_tokens,
+                usage_after_reply.usage_ratio * 100.0
+            );
+        }
+
         memory.push("assistant", reply);
+        memory.save_to_disk()?;
 
-        if memory.compress_if_needed(&client, &selected_model).await? {
-            println!("[Контекст сжат: старые реплики перенесены в выжимку]\n");
+        if let Some(after_compress) = memory.compress_if_needed(&client, &selected_model).await? {
+            println!(
+                "[Карточка состояния обновлена и сохранена: контекст ~{} / {} токенов ({:.1}%)]\n",
+                after_compress.used_tokens_est,
+                after_compress.context_limit_tokens,
+                after_compress.usage_ratio * 100.0
+            );
         }
     }
 
