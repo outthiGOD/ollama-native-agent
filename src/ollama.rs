@@ -98,11 +98,6 @@ impl OllamaClient {
         }
     }
 
-    pub async fn list_models(&self) -> Result<Vec<String>> {
-        let info = self.list_models_with_sizes().await?;
-        Ok(info.into_iter().map(|(name, _)| name).collect())
-    }
-
     pub async fn list_models_with_sizes(&self) -> Result<Vec<(String, u64)>> {
         let url = format!("{}/api/tags", self.base_url);
         let resp: TagsResponse = self

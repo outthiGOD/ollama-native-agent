@@ -17,7 +17,7 @@
 *.pem
 *.key
 
-# Runtime data, memory state, tuning calibration, and overrides
+# Runtime data, memory state, tuning calibration, overrides, backups, and logs
 data/memory/
 data/tuning/calibration.json
 data/tuning/overrides.json

@@ -3,25 +3,20 @@ mod ollama;
 mod tuning;
 
 use anyhow::Result;
-use memory::ChatMemory;
+use memory::{compaction::MemoryUsage, ChatMemory};
 use ollama::{ModelOptions, OllamaClient};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use tuning::{
-    build_continuation_prompt, is_continuation_request, is_likely_memory_or_ctx_error,
-    run_calibration, tune_for_turn_v2, CalibrationStore, OverrideStore, ProfileOverride,
-    TaskProfile,
+    build_continuation_prompt, calibration::run_calibration, is_continuation_request,
+    is_likely_memory_or_ctx_error, tune_for_turn_v2, CalibrationStore, OverrideStore,
+    ProfileOverride, TaskProfile,
 };
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let client = OllamaClient::new("http://localhost:11434");
-    let models_with_sizes = client.list_models_with_sizes().await?;
-
-    if models_with_sizes.is_empty() {
-        println!("В Ollama не найдено установленных моделей. Установите модель командой `ollama pull <имя>` и попробуйте снова.");
-        return Ok(());
-    }
-
+async fn prompt_model_selection(
+    client: &OllamaClient,
+    models_with_sizes: &[(String, u64)],
+) -> Result<(String, HashMap<String, u64>)> {
     let model_sizes_bytes = client.model_sizes_map().await;
 
     println!("Доступные модели в Ollama:");
@@ -47,6 +42,95 @@ async fn main() -> Result<()> {
         _ => models_with_sizes[0].0.clone(),
     };
 
+    Ok((selected_model, model_sizes_bytes))
+}
+
+fn print_startup_banner(
+    selected_model: &str,
+    memory: &ChatMemory,
+    compress_threshold: f64,
+    keep_last: usize,
+) {
+    println!("\nВыбрана модель: {}", selected_model);
+    println!(
+        "Память: порог сжатия {:.0}%, хвост {} сообщ., бюджет памяти ~{} ток.",
+        compress_threshold * 100.0,
+        keep_last,
+        memory.memory_budget_tokens
+    );
+    println!(
+        "Загружено: якорей={}, фактов={}, проектных заметок={}, карточка={}, свежих сообщ.={}",
+        memory.pinned_facts.len(),
+        memory.semantic_notes.len(),
+        memory.project_notes.len(),
+        if memory.summary.is_some() { "да" } else { "нет" },
+        memory.recent.len()
+    );
+    println!(
+        "Команды: /exit, /clear, /summary, /context, /memory [pins|sem|prj], /pin <текст>, /remember <текст>, /project-note <текст>, /forget <id или фраза>, /calibrate, /override <code|web|files|chat> [ctx=..] [temp=..] [pred=..] [model], /override-clear [профиль] [model]\n"
+    );
+}
+
+fn print_context_usage(u: &MemoryUsage) {
+    println!(
+        "\n[Контекст: ~{} / {} токенов ({:.1}%), источник: {}, свежих сообщ.: {}, карточка: {}, якорей: {}, фактов: {}, проект: {}]\n",
+        u.used_tokens_est,
+        u.context_limit_tokens,
+        u.usage_ratio * 100.0,
+        if u.has_real_tokens { "Ollama + дельта" } else { "оценка по символам" },
+        u.recent_messages,
+        if u.has_summary { "есть" } else { "нет" },
+        u.pinned_count,
+        u.semantic_count,
+        u.project_count
+    );
+}
+
+fn parse_override_command(rest: &str) -> Option<(TaskProfile, ProfileOverride, bool)> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let prof = parts.first().and_then(|p| TaskProfile::from_label(p))?;
+
+    let mut ov = ProfileOverride::default();
+    let mut bind_to_model = false;
+
+    for token in parts.iter().skip(1) {
+        if token.eq_ignore_ascii_case("model") {
+            bind_to_model = true;
+        } else if let Some(v) = token.strip_prefix("ctx=") {
+            if let Ok(n) = v.parse::<u32>() {
+                ov.num_ctx = Some(n);
+            }
+        } else if let Some(v) = token.strip_prefix("temp=") {
+            if let Ok(f) = v.parse::<f32>() {
+                ov.temperature = Some(f);
+            }
+        } else if let Some(v) = token.strip_prefix("pred=") {
+            if let Ok(n) = v.parse::<i32>() {
+                ov.num_predict = Some(n);
+            }
+        }
+    }
+
+    if ov.num_ctx.is_none() && ov.temperature.is_none() && ov.num_predict.is_none() {
+        return None;
+    }
+
+    Some((prof, ov, bind_to_model))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = OllamaClient::new("http://localhost:11434");
+    let models_with_sizes = client.list_models_with_sizes().await?;
+
+    if models_with_sizes.is_empty() {
+        println!("В Ollama не найдено установленных моделей. Установите модель командой `ollama pull <имя>` и попробуйте снова.");
+        return Ok(());
+    }
+
+    let (selected_model, model_sizes_bytes) =
+        prompt_model_selection(&client, &models_with_sizes).await?;
+
     let context_limit_tokens = 4096;
     let compress_threshold = 0.70;
     let keep_last = 4;
@@ -67,24 +151,7 @@ async fn main() -> Result<()> {
     let mut last_profile: Option<TaskProfile> = None;
     let mut last_assistant_reply: Option<String> = None;
 
-    println!("\nВыбрана модель: {}", selected_model);
-    println!(
-        "Память: порог сжатия {:.0}%, хвост {} сообщ., бюджет памяти ~{} ток.",
-        compress_threshold * 100.0,
-        keep_last,
-        memory_budget_tokens
-    );
-    println!(
-        "Загружено: якорей={}, фактов={}, проектных заметок={}, карточка={}, свежих сообщ.={}",
-        memory.pinned_facts.len(),
-        memory.semantic_notes.len(),
-        memory.project_notes.len(),
-        if memory.summary.is_some() { "да" } else { "нет" },
-        memory.recent.len()
-    );
-    println!(
-        "Команды: /exit, /clear, /summary, /context, /memory [pins|sem|prj], /pin <текст>, /remember <текст>, /project-note <текст>, /forget <id или фраза>, /calibrate, /override <code|web|files|chat> [ctx=..] [temp=..] [pred=..] [model], /override-clear [профиль] [model]\n"
-    );
+    print_startup_banner(&selected_model, &memory, compress_threshold, keep_last);
 
     loop {
         print!("Вы > ");
@@ -123,24 +190,16 @@ async fn main() -> Result<()> {
 
         if text == "/context" {
             let u = memory.usage();
-            println!(
-                "\n[Контекст: ~{} / {} токенов ({:.1}%), источник: {}, свежих сообщ.: {}, карточка: {}, якорей: {}, фактов: {}, проект: {}]\n",
-                u.used_tokens_est,
-                u.context_limit_tokens,
-                u.usage_ratio * 100.0,
-                if u.has_real_tokens { "Ollama + дельта" } else { "оценка по символам" },
-                u.recent_messages,
-                if u.has_summary { "есть" } else { "нет" },
-                u.pinned_count,
-                u.semantic_count,
-                u.project_count
-            );
+            print_context_usage(&u);
             continue;
         }
 
         if text == "/memory" || text.starts_with("/memory ") {
             let filter = text.strip_prefix("/memory ").map(|s| s.trim()).unwrap_or("");
-            println!("\n[Слои памяти (бюджет подмешивания: ~{} токенов)]", memory.memory_budget_tokens);
+            println!(
+                "\n[Слои памяти (бюджет подмешивания: ~{} токенов)]",
+                memory.memory_budget_tokens
+            );
             if filter.is_empty() || filter == "pins" {
                 println!("  Жёсткие якоря ({}):", memory.pinned_facts.len());
                 for n in &memory.pinned_facts {
@@ -205,7 +264,10 @@ async fn main() -> Result<()> {
         }
 
         if text == "/calibrate" {
-            println!("\n[Запускаю калибровку модели '{}' (короткий + длинный тест)...]", selected_model);
+            println!(
+                "\n[Запускаю калибровку модели '{}' (короткий + длинный тест)...]",
+                selected_model
+            );
             let cal = run_calibration(
                 &client,
                 &selected_model,
@@ -225,54 +287,42 @@ async fn main() -> Result<()> {
         }
 
         if let Some(rest) = text.strip_prefix("/override ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            let Some(prof) = parts.first().and_then(|p| TaskProfile::from_label(p)) else {
-                println!("[Укажите профиль: code, web, files или chat. Пример: /override code ctx=12288 temp=0.15 pred=6144]\n");
+            let Some((prof, ov, bind_to_model)) = parse_override_command(rest) else {
+                println!("[Укажите профиль (code, web, files, chat) и хотя бы один параметр (ctx=..., temp=..., pred=..., опционально 'model'). Пример: /override code ctx=12288 temp=0.15 pred=6144]\n");
                 continue;
             };
 
-            let mut ov = ProfileOverride::default();
-            let mut bind_to_model = false;
-
-            for token in parts.iter().skip(1) {
-                if token.eq_ignore_ascii_case("model") {
-                    bind_to_model = true;
-                } else if let Some(v) = token.strip_prefix("ctx=") {
-                    if let Ok(n) = v.parse::<u32>() {
-                        ov.num_ctx = Some(n);
-                    }
-                } else if let Some(v) = token.strip_prefix("temp=") {
-                    if let Ok(f) = v.parse::<f32>() {
-                        ov.temperature = Some(f);
-                    }
-                } else if let Some(v) = token.strip_prefix("pred=") {
-                    if let Ok(n) = v.parse::<i32>() {
-                        ov.num_predict = Some(n);
-                    }
-                }
-            }
-
-            if ov.num_ctx.is_none() && ov.temperature.is_none() && ov.num_predict.is_none() {
-                println!("[Не задано ни одного параметра. Доступно: ctx=..., temp=..., pred=..., опционально слово 'model']\n");
-                continue;
-            }
-
-            let model_opt = if bind_to_model { Some(selected_model.as_str()) } else { None };
+            let model_opt = if bind_to_model {
+                Some(selected_model.as_str())
+            } else {
+                None
+            };
             overrides.set_override(model_opt, prof, ov)?;
             println!(
                 "[Сохранено переопределение для профиля '{}' ({})]\n",
                 prof.label(),
-                if bind_to_model { &selected_model } else { "все модели" }
+                if bind_to_model {
+                    &selected_model
+                } else {
+                    "все модели"
+                }
             );
             continue;
         }
 
         if text == "/override-clear" || text.starts_with("/override-clear ") {
-            let arg = text.strip_prefix("/override-clear").map(|s| s.trim()).unwrap_or("");
+            let arg = text
+                .strip_prefix("/override-clear")
+                .map(|s| s.trim())
+                .unwrap_or("");
             let parts: Vec<&str> = arg.split_whitespace().collect();
             let bind_to_model = parts.iter().any(|t| t.eq_ignore_ascii_case("model"));
             let prof = parts.iter().find_map(|t| TaskProfile::from_label(t));
-            let model_opt = if bind_to_model { Some(selected_model.as_str()) } else { None };
+            let model_opt = if bind_to_model {
+                Some(selected_model.as_str())
+            } else {
+                None
+            };
             let count = overrides.clear_override(model_opt, prof)?;
             println!("[Сброшено переопределений: {}]\n", count);
             continue;
@@ -315,18 +365,30 @@ async fn main() -> Result<()> {
                 .join(",")
         };
 
+        let offload_info = if plan.memory_info.host_ram_used_by_ollama_mb > 0 {
+            format!(", CPU-RAM +{}МБ", plan.memory_info.host_ram_used_by_ollama_mb)
+        } else {
+            String::new()
+        };
+
         println!(
-            "\n[Автонастройка: профиль={}{}, temp={:.2}, num_ctx={}, num_predict={}, threads={}, keep_alive={}, RAM={} МБ, VRAM={} МБ (доля {:.0}%), tools=[{}]{}{}]",
+            "\n[Автонастройка: профиль={}{}, temp={:.2}, num_ctx={}, num_predict={}, threads={}, keep_alive={}, RAM {}/{}МБ, VRAM {}МБ (доля {:.0}%){}, tools=[{}]{}{}]",
             plan.profile.label(),
-            if is_cont && last_profile.is_some() { " (продолжение)" } else { "" },
+            if is_cont && last_profile.is_some() {
+                " (продолжение)"
+            } else {
+                ""
+            },
             active_opts.temperature.unwrap_or(0.6),
             active_opts.num_ctx.unwrap_or(4096),
             active_opts.num_predict.unwrap_or(1536),
             active_opts.num_thread.unwrap_or(4),
             plan.keep_alive,
             plan.memory_info.avail_mb,
+            plan.memory_info.total_mb,
             plan.memory_info.vram_used_mb,
             plan.memory_info.vram_share * 100.0,
+            offload_info,
             tools_summary,
             if plan.used_calibration { " [cal]" } else { "" },
             if plan.used_override { " [ov]" } else { "" }
@@ -358,7 +420,10 @@ async fn main() -> Result<()> {
 
         let (reply, stats) = match stream_res {
             Ok(ok_pair) => ok_pair,
-            Err(err) if is_likely_memory_or_ctx_error(&err) && active_opts.num_ctx.unwrap_or(4096) > 2048 => {
+            Err(err)
+                if is_likely_memory_or_ctx_error(&err)
+                    && active_opts.num_ctx.unwrap_or(4096) > 2048 =>
+            {
                 let fallback_ctx = (active_opts.num_ctx.unwrap_or(4096) / 2).max(2048);
                 active_opts.num_ctx = Some(fallback_ctx);
                 previous_ctx = Some(fallback_ctx);
