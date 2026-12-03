@@ -1,5 +1,9 @@
-pub mod fs_read;
+pub mod agent_loop;
+pub mod common;
+pub mod fs;
 pub mod security;
+
+pub use agent_loop::{filter_autonomous_readonly_tools, run_turn_with_tools};
 
 use crate::tuning::{truncate_tool_output, ToolSpec, ALL_TOOLS};
 use anyhow::Result;
@@ -50,11 +54,11 @@ impl ToolEngine {
             .unwrap_or(6000);
 
         let raw_result: Result<String> = match call.name.as_str() {
-            "fs_tree" => fs_read::tool_fs_tree(&self.sandbox, &call.arguments),
-            "fs_search" => fs_read::tool_fs_search(&self.sandbox, &call.arguments),
-            "fs_grep" => fs_read::tool_fs_grep(&self.sandbox, &call.arguments),
-            "fs_stat" => fs_read::tool_fs_stat(&self.sandbox, &call.arguments),
-            "fs_read" => fs_read::tool_fs_read(&self.sandbox, &call.arguments),
+            "fs_tree" => fs::tool_fs_tree(&self.sandbox, &call.arguments),
+            "fs_search" => fs::tool_fs_search(&self.sandbox, &call.arguments),
+            "fs_grep" => fs::tool_fs_grep(&self.sandbox, &call.arguments),
+            "fs_stat" => fs::tool_fs_stat(&self.sandbox, &call.arguments),
+            "fs_read" => fs::tool_fs_read(&self.sandbox, &call.arguments),
             other => Err(anyhow::anyhow!(
                 "Инструмент '{}' ещё не подключён или не поддерживается на Этапе 1",
                 other

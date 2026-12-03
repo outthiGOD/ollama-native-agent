@@ -10,11 +10,10 @@ use ollama::{ModelOptions, OllamaClient};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{self, Write};
-use tools::{ToolCall, ToolEngine};
+use tools::{filter_autonomous_readonly_tools, run_turn_with_tools, ToolCall, ToolEngine};
 use tuning::{
     build_continuation_prompt, calibration::run_calibration, is_continuation_request,
-    is_likely_memory_or_ctx_error, tune_for_turn_v2, CalibrationStore, OverrideStore,
-    ProfileOverride, TaskProfile,
+    tune_for_turn_v2, CalibrationStore, OverrideStore, ProfileOverride, TaskProfile,
 };
 
 async fn prompt_model_selection(
@@ -68,7 +67,11 @@ fn print_startup_banner(
         memory.pinned_facts.len(),
         memory.semantic_notes.len(),
         memory.project_notes.len(),
-        if memory.summary.is_some() { "да" } else { "нет" },
+        if memory.summary.is_some() {
+            "да"
+        } else {
+            "нет"
+        },
         memory.recent.len()
     );
     println!(
@@ -76,7 +79,7 @@ fn print_startup_banner(
         tool_engine.sandbox.primary_root().display()
     );
     println!(
-        "Команды: /exit, /clear, /summary, /context, /memory [pins|sem|prj], /pin <текст>, /remember <текст>, /project-note <текст>, /forget <id или фраза>, /calibrate, /override <code|web|files|chat> [ctx=..] [temp=..] [pred=..] [model], /override-clear [профиль] [model], /tool <fs_tree|fs_search|fs_grep|fs_stat|fs_read> [json]\n"
+        "Команды: /exit, /clear, /summary, /context, /memory [pins|sem|prj], /pin <текст>, /remember <текст>, /project-note <текст>, /forget <id или фраза>, /calibrate, /override <code|web|files|chat> [ctx=..] [temp=..] [pred=..] [model], /override-clear [профиль] [model], /tool <fs_tree|fs_search|fs_grep|fs_stat|fs_read> [json (поддерживает mode=outline, start_line, line_count, ranges)]\n"
     );
 }
 
@@ -131,7 +134,7 @@ fn parse_tool_command(rest: &str) -> Result<(String, Value)> {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
         anyhow::bail!(
-            "Укажите имя инструмента и опционально JSON-аргументы. Пример: /tool fs_read {{\"path\":\"Cargo.toml\",\"start_line\":1,\"line_count\":30}}"
+            "Укажите имя инструмента и опционально JSON-аргументы. Пример: /tool fs_read {{\"path\":\"src/main.rs\",\"mode\":\"outline\"}}"
         );
     }
 
@@ -205,7 +208,10 @@ async fn run_chat_loop(
         }
 
         if text == "/memory" || text.starts_with("/memory ") {
-            let filter = text.strip_prefix("/memory ").map(|s| s.trim()).unwrap_or("");
+            let filter = text
+                .strip_prefix("/memory ")
+                .map(|s| s.trim())
+                .unwrap_or("");
             println!(
                 "\n[Слои памяти (бюджет подмешивания: ~{} токенов)]",
                 memory.memory_budget_tokens
@@ -236,7 +242,11 @@ async fn run_chat_loop(
             let updated = memory.add_pinned_fact(pin_text)?;
             println!(
                 "[{} в жёсткие якоря]\n",
-                if updated { "Обновлено" } else { "Добавлено" }
+                if updated {
+                    "Обновлено"
+                } else {
+                    "Добавлено"
+                }
             );
             continue;
         }
@@ -245,7 +255,11 @@ async fn run_chat_loop(
             let updated = memory.add_semantic_note(note_text)?;
             println!(
                 "[{} в смысловую память]\n",
-                if updated { "Обновлено" } else { "Добавлено" }
+                if updated {
+                    "Обновлено"
+                } else {
+                    "Добавлено"
+                }
             );
             continue;
         }
@@ -254,7 +268,11 @@ async fn run_chat_loop(
             let updated = memory.add_project_note(proj_text)?;
             println!(
                 "[{} в проектную память]\n",
-                if updated { "Обновлено" } else { "Добавлено" }
+                if updated {
+                    "Обновлено"
+                } else {
+                    "Добавлено"
+                }
             );
             continue;
         }
@@ -278,13 +296,8 @@ async fn run_chat_loop(
                 "\n[Запускаю калибровку модели '{}' (короткий + длинный тест)...]",
                 selected_model
             );
-            let cal = run_calibration(
-                client,
-                selected_model,
-                model_sizes_bytes,
-                calibration,
-            )
-            .await?;
+            let cal =
+                run_calibration(client, selected_model, model_sizes_bytes, calibration).await?;
             println!(
                 "[Калибровка готова: короткий тест {:.1} tok/s, длинный тест {:.1} tok/s, промпт {:.1} tok/s, рек. max_ctx={}, scale={:.2}]\n",
                 cal.short_tok_per_sec,
@@ -382,10 +395,11 @@ async fn run_chat_loop(
             previous_ctx = Some(ctx);
         }
 
-        let tools_summary = if plan.pruned_tools.is_empty() {
+        let autonomous_tools = filter_autonomous_readonly_tools(&plan.pruned_tools);
+        let tools_summary = if autonomous_tools.is_empty() {
             "none".to_string()
         } else {
-            plan.pruned_tools
+            autonomous_tools
                 .iter()
                 .map(|t| t.name)
                 .collect::<Vec<_>>()
@@ -393,7 +407,10 @@ async fn run_chat_loop(
         };
 
         let offload_info = if plan.memory_info.host_ram_used_by_ollama_mb > 0 {
-            format!(", CPU-RAM +{}МБ", plan.memory_info.host_ram_used_by_ollama_mb)
+            format!(
+                ", CPU-RAM +{}МБ",
+                plan.memory_info.host_ram_used_by_ollama_mb
+            )
         } else {
             String::new()
         };
@@ -428,56 +445,24 @@ async fn run_chat_loop(
         memory.push("user", effective_input);
         let messages_to_send = memory.build_messages();
 
-        print!("Ассистент > ");
-        io::stdout().flush()?;
+        let outcome = run_turn_with_tools(
+            client,
+            selected_model,
+            messages_to_send,
+            &autonomous_tools,
+            tool_engine,
+            &mut active_opts,
+            plan.keep_alive.as_str(),
+        )
+        .await?;
 
-        let stream_res = client
-            .chat_stream_with_tuning(
-                selected_model,
-                &messages_to_send,
-                Some(&active_opts),
-                Some(plan.keep_alive.as_str()),
-                |piece| {
-                    print!("{}", piece);
-                    io::stdout().flush()?;
-                    Ok(())
-                },
-            )
-            .await;
+        if let Some(c) = outcome.updated_ctx {
+            previous_ctx = Some(c);
+            memory.set_context_limit_tokens(c as usize);
+        }
 
-        let (reply, stats) = match stream_res {
-            Ok(ok_pair) => ok_pair,
-            Err(err)
-                if is_likely_memory_or_ctx_error(&err)
-                    && active_opts.num_ctx.unwrap_or(4096) > 2048 =>
-            {
-                let fallback_ctx = (active_opts.num_ctx.unwrap_or(4096) / 2).max(2048);
-                active_opts.num_ctx = Some(fallback_ctx);
-                previous_ctx = Some(fallback_ctx);
-                memory.set_context_limit_tokens(fallback_ctx as usize);
-                println!(
-                    "\n[Авто-откат при ошибке памяти/контекста: снижаю num_ctx до {} и повторяю запрос...]",
-                    fallback_ctx
-                );
-                print!("Ассистент > ");
-                io::stdout().flush()?;
-
-                client
-                    .chat_stream_with_tuning(
-                        selected_model,
-                        &messages_to_send,
-                        Some(&active_opts),
-                        Some("2m"),
-                        |piece| {
-                            print!("{}", piece);
-                            io::stdout().flush()?;
-                            Ok(())
-                        },
-                    )
-                    .await?
-            }
-            Err(err) => return Err(err),
-        };
+        let reply = outcome.final_reply;
+        let stats = outcome.last_stats;
 
         if reply.trim().is_empty() {
             println!("[Модель вернула пустой ответ]");
@@ -500,12 +485,18 @@ async fn run_chat_loop(
             let speed_info = live_ema
                 .map(|tps| format!(" | скорость ~{:.1} tok/s", tps))
                 .unwrap_or_default();
+            let tools_used_info = if outcome.tool_calls_made > 0 {
+                format!(" | вызовов тулзов: {}", outcome.tool_calls_made)
+            } else {
+                String::new()
+            };
             println!(
-                "[Токены: промпт {}{}, ответ {}{} | контекст ~{} / {} ({:.1}%)]\n",
+                "[Токены: промпт {}{}, ответ {}{}{} | контекст ~{} / {} ({:.1}%)]\n",
                 p,
                 cached_info,
                 c,
                 speed_info,
+                tools_used_info,
                 usage_after_reply.used_tokens_est,
                 usage_after_reply.context_limit_tokens,
                 usage_after_reply.usage_ratio * 100.0
