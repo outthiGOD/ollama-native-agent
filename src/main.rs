@@ -79,7 +79,7 @@ fn print_startup_banner(
         tool_engine.sandbox.primary_root().display()
     );
     println!(
-        "Команды: /exit, /clear, /summary, /context, /memory [pins|sem|prj], /pin <текст>, /remember <текст>, /project-note <текст>, /forget <id или фраза>, /calibrate, /override <code|web|files|chat> [ctx=..] [temp=..] [pred=..] [model], /override-clear [профиль] [model], /tool <fs_tree|fs_search|fs_grep|fs_stat|fs_read> [json (поддерживает mode=outline, start_line, line_count, ranges)]\n"
+        "Команды: /exit, /clear, /summary, /context, /memory [pins|sem|prj], /pin <текст>, /remember <текст>, /project-note <текст>, /forget <id или фраза>, /calibrate, /override <code|web|files|chat> [ctx=..] [temp=..] [pred=..] [model], /override-clear [профиль] [model], /tool <fs_tree|fs_search|fs_grep|fs_stat|fs_read> [json]\n"
     );
 }
 

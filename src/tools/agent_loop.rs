@@ -21,16 +21,16 @@ pub fn filter_autonomous_readonly_tools(pruned_tools: &[ToolSpec]) -> Vec<ToolSp
 fn describe_tool(spec: &ToolSpec) -> &'static str {
     match spec.name {
         "fs_tree" => {
-            "- fs_tree: дерево каталогов в песочнице. Аргументы: {\"path\"?: string, \"max_depth\"?: number (1..8), \"include_hidden\"?: bool}"
+            "- fs_tree: дерево каталогов и файлов с учётом .gitignore и словаря игнорируемых папок. Аргументы: {\"path\"?: string, \"max_depth\"?: number, \"max_entries\"?: number, \"include_hidden\"?: bool, \"dirs_only\"?: bool, \"extension\"?: string, \"show_size\"?: bool, \"respect_gitignore\"?: bool, \"use_ignore_lexicon\"?: bool}"
         }
         "fs_search" => {
-            "- fs_search: поиск файлов по имени/маске/расширению. Аргументы: {\"query\"?: string, \"path\"?: string, \"extension\"?: string, \"max_results\"?: number}"
+            "- fs_search: поиск файлов и каталогов по имени, маске, расширению и релевантности. Аргументы: {\"query\"?: string, \"path\"?: string, \"extension\"?: string, \"extensions\"?: [string], \"kind\"?: \"any\"|\"file\"|\"dir\", \"sort_by\"?: \"relevance\"|\"name\"|\"mtime\", \"respect_gitignore\"?: bool, \"max_results\"?: number, \"include_hidden\"?: bool, \"use_everything\"?: bool}"
         }
         "fs_grep" => {
-            "- fs_grep: поиск подстроки внутри текстовых файлов. Аргументы: {\"pattern\": string, \"path\"?: string, \"extension\"?: string, \"case_insensitive\"?: bool, \"context_lines\"?: number}"
+            "- fs_grep: поиск строки/подстроки по содержимому файлов с группировкой по файлам и символами. Аргументы: {\"pattern\": string, \"path\"?: string, \"extension\"?: string, \"case_insensitive\"?: bool, \"whole_word\"?: bool, \"skip_comments\"?: bool, \"include_symbol\"?: bool, \"compact\"?: bool, \"context_lines\"?: number, \"max_per_file\"?: number, \"max_matches\"?: number}"
         }
         "fs_stat" => {
-            "- fs_stat: метаданные файла или папки (тип, размер, дата). Аргументы: {\"path\": string}"
+            "- fs_stat: подробные метаданные файла, каталога или ссылки (размер, тип, mtime, число строк и хэш для текстовых файлов). Аргументы: {\"path\": string, \"compact\"?: bool}"
         }
         "fs_read" => {
             "- fs_read: чтение текстового файла чанками, по имени символа или в режиме карты символов (`outline`). Аргументы: {\"path\": string, \"mode\"?: \"lines\"|\"outline\", \"symbol\"?: string, \"context_padding\"?: number, \"start_line\"?: number, \"line_count\"?: number (по умолчанию 150), \"ranges\"?: [{\"start_line\": number, \"line_count\": number}]}"
@@ -39,13 +39,16 @@ fn describe_tool(spec: &ToolSpec) -> &'static str {
     }
 }
 
-pub fn build_tools_system_prompt(allowed_tools: &[ToolSpec]) -> Option<String> {
+pub fn build_tools_system_prompt(allowed_tools: &[ToolSpec], sandbox_root: &str) -> Option<String> {
     if allowed_tools.is_empty() {
         return None;
     }
 
     let mut lines = vec![
-        "У тебя есть доступ к локальным инструментам чтения файлов в песочнице проекта (корень E:\\Jarvis).".to_string(),
+        format!(
+            "У тебя есть доступ к локальным инструментам чтения файлов в песочнице проекта (корень {}).",
+            sandbox_root
+        ),
         "Доступные инструменты на этот ход:".to_string(),
     ];
 
@@ -66,6 +69,14 @@ pub fn build_tools_system_prompt(allowed_tools: &[ToolSpec]) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+fn clean_json_block(raw: &str) -> &str {
+    raw.trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim()
+}
+
 fn extract_tool_call(raw_reply: &str) -> Option<ToolCall> {
     let trimmed = raw_reply.trim();
 
@@ -77,24 +88,13 @@ fn extract_tool_call(raw_reply: &str) -> Option<ToolCall> {
             after_start.trim()
         };
 
-        let clean_json = json_str
-            .trim_start_matches("```json")
-            .trim_start_matches("```")
-            .trim_end_matches("```")
-            .trim();
-
+        let clean_json = clean_json_block(json_str);
         if let Ok(call) = serde_json::from_str::<ToolCall>(clean_json) {
             return Some(call);
         }
     }
 
-    // Резервный разбор, если модель выдала чистый JSON-объект {"name": "...", "arguments": {...}}
-    let candidate = trimmed
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
-
+    let candidate = clean_json_block(trimmed);
     if candidate.starts_with('{') && candidate.ends_with('}') {
         if let Ok(val) = serde_json::from_str::<Value>(candidate) {
             if val.get("name").and_then(|v| v.as_str()).is_some() {
@@ -220,7 +220,8 @@ pub async fn run_turn_with_tools(
     keep_alive: &str,
 ) -> Result<AgentTurnOutcome> {
     let mut working_messages = Vec::with_capacity(base_messages.len() + MAX_TOOL_STEPS * 2 + 1);
-    if let Some(sys_tools_prompt) = build_tools_system_prompt(allowed_tools) {
+    let sandbox_root = tool_engine.sandbox.primary_root().display().to_string();
+    if let Some(sys_tools_prompt) = build_tools_system_prompt(allowed_tools, &sandbox_root) {
         working_messages.push(ChatMessage {
             role: "system".to_string(),
             content: sys_tools_prompt,

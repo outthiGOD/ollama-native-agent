@@ -3,9 +3,12 @@ use crate::tools::security::{is_likely_binary_bytes, SandboxPolicy};
 use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 const DEFAULT_READ_CHUNK_LINES: usize = 150;
 const MAX_READ_CHUNK_LINES: usize = 1000;
@@ -50,6 +53,47 @@ struct ScanState {
     in_block_comment: bool,
     in_double_quote: bool,
     raw_string_hashes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReadHistoryEntry {
+    mtime_nanos: u128,
+    read_count: usize,
+}
+
+static READ_HISTORY: OnceLock<Mutex<HashMap<PathBuf, ReadHistoryEntry>>> = OnceLock::new();
+
+fn read_history_map() -> &'static Mutex<HashMap<PathBuf, ReadHistoryEntry>> {
+    READ_HISTORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_mtime_nanos(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn record_and_check_repeat_read(path: &Path, meta: &fs::Metadata) -> Option<usize> {
+    let mtime = file_mtime_nanos(meta);
+    let mut guard = read_history_map().lock().ok()?;
+    match guard.get_mut(path) {
+        Some(entry) if entry.mtime_nanos == mtime => {
+            entry.read_count += 1;
+            Some(entry.read_count)
+        }
+        _ => {
+            guard.insert(
+                path.to_path_buf(),
+                ReadHistoryEntry {
+                    mtime_nanos: mtime,
+                    read_count: 1,
+                },
+            );
+            None
+        }
+    }
 }
 
 fn scan_code_line_outside_strings(line: &str, state: &mut ScanState) -> (String, i32) {
@@ -154,6 +198,27 @@ fn scan_code_line_outside_strings(line: &str, state: &mut ScanState) -> (String,
     (code_out, brace_delta)
 }
 
+fn extract_impl_target_name(cleaned_after_impl: &str) -> String {
+    let without_generics = if let Some(gt) = cleaned_after_impl.find('>') {
+        &cleaned_after_impl[gt + 1..]
+    } else {
+        cleaned_after_impl
+    };
+    let header = without_generics
+        .split('{')
+        .next()
+        .unwrap_or(without_generics)
+        .trim();
+    let parts: Vec<&str> = header.split(" for ").collect();
+    let chosen = parts.last().copied().unwrap_or(header).trim();
+    chosen
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .last()
+        .unwrap_or("")
+        .to_string()
+}
+
 fn extract_symbol_name(trimmed: &str, ext: &str) -> String {
     let cleaned = trimmed
         .trim_start_matches("pub(crate) ")
@@ -165,6 +230,10 @@ fn extract_symbol_name(trimmed: &str, ext: &str) -> String {
         .trim_start_matches("unsafe ")
         .trim_start_matches("const ");
 
+    if ext == "rs" && cleaned.starts_with("impl ") {
+        return extract_impl_target_name(cleaned.trim_start_matches("impl "));
+    }
+
     let rest = if ext == "rs" {
         cleaned
             .strip_prefix("fn ")
@@ -174,7 +243,6 @@ fn extract_symbol_name(trimmed: &str, ext: &str) -> String {
             .or_else(|| cleaned.strip_prefix("mod "))
             .or_else(|| cleaned.strip_prefix("static "))
             .or_else(|| cleaned.strip_prefix("type "))
-            .or_else(|| cleaned.strip_prefix("impl "))
     } else if ext == "py" {
         cleaned
             .strip_prefix("def ")
@@ -196,27 +264,6 @@ fn extract_symbol_name(trimmed: &str, ext: &str) -> String {
     };
 
     let target = rest.unwrap_or(cleaned).trim();
-    if ext == "rs" && cleaned.starts_with("impl ") {
-        let without_generics = if let Some(gt) = target.find('>') {
-            &target[gt + 1..]
-        } else {
-            target
-        };
-        let header = without_generics
-            .split('{')
-            .next()
-            .unwrap_or(without_generics)
-            .trim();
-        let parts: Vec<&str> = header.split(" for ").collect();
-        let chosen = parts.last().copied().unwrap_or(header).trim();
-        return chosen
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|s| !s.is_empty())
-            .last()
-            .unwrap_or("")
-            .to_string();
-    }
-
     target
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .next()
@@ -224,7 +271,12 @@ fn extract_symbol_name(trimmed: &str, ext: &str) -> String {
         .to_string()
 }
 
-fn is_symbol_declaration(trimmed: &str, ext: &str) -> bool {
+fn is_symbol_declaration(
+    trimmed: &str,
+    ext: &str,
+    inside_impl_block: bool,
+    brace_depth: i32,
+) -> bool {
     let no_pub = trimmed
         .trim_start_matches("pub(crate) ")
         .trim_start_matches("pub(super) ")
@@ -232,18 +284,21 @@ fn is_symbol_declaration(trimmed: &str, ext: &str) -> bool {
 
     match ext {
         "rs" => {
-            no_pub.starts_with("fn ")
+            let is_top_or_impl_fn = no_pub.starts_with("fn ")
                 || no_pub.starts_with("async fn ")
                 || no_pub.starts_with("unsafe fn ")
                 || no_pub.starts_with("pub async fn ")
-                || no_pub.starts_with("struct ")
+                || no_pub.starts_with("const fn ")
+                || no_pub.starts_with("pub const fn ");
+            let is_top_item = no_pub.starts_with("struct ")
                 || no_pub.starts_with("enum ")
                 || no_pub.starts_with("trait ")
                 || no_pub.starts_with("impl ")
                 || no_pub.starts_with("mod ")
                 || no_pub.starts_with("const ")
                 || no_pub.starts_with("static ")
-                || no_pub.starts_with("type ")
+                || no_pub.starts_with("type ");
+            is_top_item || (is_top_or_impl_fn && (brace_depth == 0 || inside_impl_block))
         }
         "py" => {
             trimmed.starts_with("def ")
@@ -264,6 +319,13 @@ fn is_symbol_declaration(trimmed: &str, ext: &str) -> bool {
         }
         "go" => trimmed.starts_with("func ") || trimmed.starts_with("type "),
         "toml" => trimmed.starts_with('[') && trimmed.ends_with(']'),
+        "md" | "markdown" => trimmed.starts_with('#'),
+        "json" => {
+            brace_depth == 1
+                && trimmed.starts_with('"')
+                && trimmed.split('"').nth(1).is_some()
+                && trimmed.contains(':')
+        }
         _ => false,
     }
 }
@@ -278,6 +340,7 @@ fn collect_file_symbols(path: &Path, all_lines: &[String]) -> Vec<OutlineSymbol>
     let mut symbols: Vec<OutlineSymbol> = Vec::new();
     let mut state = ScanState::default();
     let mut brace_depth: i32 = 0;
+    let mut active_impl: Option<(String, i32)> = None;
     let mut pending_block: Option<(usize, i32, String, String)> = None;
 
     for (idx, raw_line) in all_lines.iter().enumerate() {
@@ -285,20 +348,50 @@ fn collect_file_symbols(path: &Path, all_lines: &[String]) -> Vec<OutlineSymbol>
         let trimmed = raw_line.trim();
         let (clean_code, brace_delta) = scan_code_line_outside_strings(raw_line, &mut state);
 
-        if is_symbol_declaration(trimmed, &ext) {
-            let signature = format_display_line(trimmed);
+        if let Some((_, impl_parent_depth)) = active_impl {
+            if brace_depth + brace_delta <= impl_parent_depth {
+                active_impl = None;
+            }
+        }
+
+        let inside_impl = active_impl.is_some();
+
+        if is_symbol_declaration(trimmed, &ext, inside_impl, brace_depth) {
+            let mut signature = format_display_line(trimmed);
             let name = if ext == "toml" {
                 trimmed
                     .trim_matches(|c| c == '[' || c == ']')
                     .trim()
                     .to_string()
+            } else if ext == "json" {
+                trimmed.split('"').nth(1).unwrap_or("").to_string()
+            } else if matches!(ext.as_str(), "md" | "markdown") {
+                trimmed.trim_start_matches('#').trim().to_string()
             } else {
-                extract_symbol_name(&clean_code, &ext)
+                let base_name = extract_symbol_name(&clean_code, &ext);
+                if ext == "rs" && inside_impl {
+                    if let Some((ref impl_name, _)) = active_impl {
+                        if !impl_name.is_empty() && !base_name.is_empty() {
+                            signature = format!("{} [{}]", signature, impl_name);
+                        }
+                    }
+                }
+                base_name
             };
+
+            let is_impl_header = ext == "rs"
+                && trimmed
+                    .trim_start_matches("pub(crate) ")
+                    .trim_start_matches("pub(super) ")
+                    .trim_start_matches("pub ")
+                    .starts_with("impl ");
 
             if brace_delta > 0 {
                 let target_depth = brace_depth;
                 brace_depth += brace_delta;
+                if is_impl_header && !name.is_empty() {
+                    active_impl = Some((name.clone(), target_depth));
+                }
                 pending_block = Some((line_no, target_depth, signature, name));
             } else {
                 brace_depth = (brace_depth + brace_delta).max(0);
@@ -441,6 +534,7 @@ fn render_slice<'a, I>(
     requested_end_inclusive: usize,
     lines_iter: I,
     merged_note: Option<usize>,
+    repeat_count: Option<usize>,
 ) -> String
 where
     I: Iterator<Item = (usize, &'a str)>,
@@ -474,17 +568,22 @@ where
         Some(n) if n > 1 => format!(", объединено {} фрагм.", n),
         _ => String::new(),
     };
+    let repeat_suffix = match repeat_count {
+        Some(n) if n > 1 => format!(", повторное чтение #{} без изменений mtime", n),
+        _ => String::new(),
+    };
 
     let mut out = Vec::with_capacity(rendered_lines.len() + 3);
     out.push(format!(
-        "Файл: {} (строки {}..{} из {}, запрошено до {}, has_more={}{})",
+        "Файл: {} (строки {}..{} из {}, запрошено до {}, has_more={}{}{})",
         rel_path,
         start_line,
         actual_end,
         total_lines,
         requested_end_inclusive,
         has_more_in_file,
-        merge_suffix
+        merge_suffix,
+        repeat_suffix
     ));
     out.extend(rendered_lines);
 
@@ -518,6 +617,7 @@ fn read_symbol_snippet(
     all_lines: &[String],
     symbol_query: &str,
     padding: usize,
+    repeat_count: Option<usize>,
 ) -> Result<String> {
     let q = symbol_query.trim();
     if q.is_empty() {
@@ -603,6 +703,7 @@ fn read_symbol_snippet(
         end_line,
         slice_iter,
         None,
+        repeat_count,
     );
     if candidates.len() > 1 {
         let other_names: Vec<String> = candidates
@@ -638,6 +739,7 @@ fn read_single_range_streaming(
     rel_path: &str,
     start_line: usize,
     line_count: usize,
+    repeat_count: Option<usize>,
 ) -> Result<String> {
     let reader = BufReader::new(File::open(resolved)?);
     let mut lines_iter = reader.lines().enumerate();
@@ -652,7 +754,6 @@ fn read_single_range_streaming(
         if line_no >= start_line && line_no <= end_target_inclusive {
             window_lines.push((line_no, line_str));
         } else if line_no > end_target_inclusive {
-            // Дочитываем счётчик строк для точного total_lines (ограниченно разумным размером)
             if fs::metadata(resolved)?.len() <= policy.max_read_bytes * 4 {
                 for (_, rem_res) in lines_iter {
                     let _ = rem_res?;
@@ -684,6 +785,7 @@ fn read_single_range_streaming(
         end_target_inclusive.min(total_seen),
         iter,
         None,
+        repeat_count,
     ))
 }
 
@@ -722,7 +824,8 @@ pub fn tool_fs_read(policy: &SandboxPolicy, args: &Value) -> Result<String> {
         );
     }
 
-    // Потоковый путь для одиночного диапазона без outline/ranges/symbol — работает даже при большом файле
+    let repeat_count = record_and_check_repeat_read(&resolved, &meta);
+
     if mode != "outline"
         && parsed.ranges.is_none()
         && parsed.symbol.is_none()
@@ -733,7 +836,14 @@ pub fn tool_fs_read(policy: &SandboxPolicy, args: &Value) -> Result<String> {
             .line_count
             .unwrap_or(DEFAULT_READ_CHUNK_LINES)
             .clamp(1, MAX_READ_CHUNK_LINES);
-        return read_single_range_streaming(policy, &resolved, &rel_path, start_line, line_count);
+        return read_single_range_streaming(
+            policy,
+            &resolved,
+            &rel_path,
+            start_line,
+            line_count,
+            repeat_count,
+        );
     }
 
     if meta.len() > policy.max_read_bytes {
@@ -750,7 +860,14 @@ pub fn tool_fs_read(policy: &SandboxPolicy, args: &Value) -> Result<String> {
     let all_lines: Vec<String> = reader.lines().collect::<std::io::Result<Vec<_>>>()?;
 
     if mode == "outline" {
-        return Ok(build_file_outline(&rel_path, &resolved, &all_lines));
+        let mut outline = build_file_outline(&rel_path, &resolved, &all_lines);
+        if let Some(n_reads) = repeat_count.filter(|&c| c > 1) {
+            outline.push_str(&format!(
+                "\n[Повторное чтение #{} без изменений mtime]",
+                n_reads
+            ));
+        }
+        return Ok(outline);
     }
 
     if let Some(sym_query) = parsed.symbol.as_deref() {
@@ -758,7 +875,14 @@ pub fn tool_fs_read(policy: &SandboxPolicy, args: &Value) -> Result<String> {
             .context_padding
             .unwrap_or(DEFAULT_SYMBOL_PADDING)
             .min(15);
-        return read_symbol_snippet(&rel_path, &resolved, &all_lines, sym_query, padding);
+        return read_symbol_snippet(
+            &rel_path,
+            &resolved,
+            &all_lines,
+            sym_query,
+            padding,
+            repeat_count,
+        );
     }
 
     if let Some(ranges) = parsed.ranges {
@@ -778,6 +902,7 @@ pub fn tool_fs_read(policy: &SandboxPolicy, args: &Value) -> Result<String> {
                 r.end_line_inclusive,
                 iter,
                 Some(r.merged_count),
+                repeat_count,
             );
             parts.push(format!("--- Чанк {} ---\n{}", idx + 1, chunk));
         }
@@ -820,5 +945,6 @@ pub fn tool_fs_read(policy: &SandboxPolicy, args: &Value) -> Result<String> {
         req_end_inclusive,
         iter,
         None,
+        repeat_count,
     ))
 }
